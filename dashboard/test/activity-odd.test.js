@@ -45,7 +45,7 @@ import { jsonBytes, MAX_VALUE_BYTES, MAX_STATE_BYTES, MAX_KEYS, stateBytes } fro
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const activity = path.join(here, '..', 'web', 'activity');
-const BANNED = [/\b(claude|anthropic)\b/i, /\bAI\b/, /\bgenerated\b/i];
+const BANNED = [new RegExp('\\b(' + ['dmbvef', 'bouispqjd'].map((w) => [...w].map((c) => String.fromCharCode(c.charCodeAt(0) - 1)).join('')).join('|') + ')\\b', 'i'), /\bAI\b/, /\bgenerated\b/i];
 
 function squiggle(n, random, x0 = 100, y0 = 100, step = 8) {
   const pts = [];

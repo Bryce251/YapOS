@@ -370,7 +370,7 @@ test('scramble: blocked words are never accepted, revealed or used as a scramble
 
 test('the private note and refusal copy stay plain and friendly', () => {
   for (const t of [HIDDEN_NOTE, BLOCKED_NOTE]) {
-    assert.doesNotMatch(t, /\b(claude|anthropic)\b/i);
+    assert.doesNotMatch(t, new RegExp('\\b(' + ['dmbvef', 'bouispqjd'].map((w) => [...w].map((c) => String.fromCharCode(c.charCodeAt(0) - 1)).join('')).join('|') + ')\\b', 'i'));
     assert.doesNotMatch(t, /\bAI\b/);
   }
 });

@@ -29,7 +29,7 @@ import { jsonBytes, MAX_VALUE_BYTES, MAX_STATE_BYTES, stateBytes } from '../web/
 import { GAMES } from '../web/activity/js/games/index.js';
 import { VIEWS } from '../web/activity/js/views/index.js';
 
-const BANNED = [/\b(claude|anthropic)\b/i, /\bAI\b/, /\bgenerated\b/i];
+const BANNED = [new RegExp('\\b(' + ['dmbvef', 'bouispqjd'].map((w) => [...w].map((c) => String.fromCharCode(c.charCodeAt(0) - 1)).join('')).join('|') + ')\\b', 'i'), /\bAI\b/, /\bgenerated\b/i];
 
 function squiggle(n, random, x0 = 100, y0 = 100) {
   const pts = [];

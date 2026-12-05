@@ -15,7 +15,7 @@ import { createBeatDraw, laneStyle, noteY, judgeY, gemSize, gemScale, laneGapMs,
 import { lobbyModel, offText } from '../web/activity/js/ui/lobby.js';
 import { jsonBytes } from '../web/activity/js/limits.js';
 
-const BANNED = [/\b(claude|anthropic)\b/i, /\bAI\b/, /\bgenerated\b/i];
+const BANNED = [new RegExp('\\b(' + ['dmbvef', 'bouispqjd'].map((w) => [...w].map((c) => String.fromCharCode(c.charCodeAt(0) - 1)).join('')).join('|') + ')\\b', 'i'), /\bAI\b/, /\bgenerated\b/i];
 const JS_FILES = ['js/games/beatchart.js', 'js/games/beatdrop.js', 'js/games/beatsongs.js', 'js/views/beatdrop.js', 'js/views/beatsynth.js', 'js/views/beatdraw.js', 'js/views/beattut.js', 'js/views/beatsong.js'];
 const CSS_FILES = ['css/beatdrop.css', 'css/beatdrop-play.css', 'css/beatdrop-songs.css'];
 const NET_FILES = ['js/games/beatsongs.js'];

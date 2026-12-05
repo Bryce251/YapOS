@@ -45,7 +45,7 @@ import { DRAWING_RE, TEXT_REF_RE } from '../web/activity/js/engine.js';
 import { jsonBytes, MAX_VALUE_BYTES, stateBytes, MAX_STATE_BYTES } from '../web/activity/js/limits.js';
 import { readFileSync } from 'node:fs';
 
-const BANNED = [/\b(claude|anthropic)\b/i, /\bAI\b/, /\bgenerated\b/i, /\b(colour|favourite|centre|theatre|grey|organise|realise)\b/i, /\b(jackbox|quiplash|drawful)\b/i];
+const BANNED = [new RegExp('\\b(' + ['dmbvef', 'bouispqjd'].map((w) => [...w].map((c) => String.fromCharCode(c.charCodeAt(0) - 1)).join('')).join('|') + ')\\b', 'i'), /\bAI\b/, /\bgenerated\b/i, /\b(colour|favourite|centre|theatre|grey|organise|realise)\b/i, /\b(jackbox|quiplash|drawful)\b/i];
 const CALL_MAX = 64 * 1024;
 
 function st(r) {

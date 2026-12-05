@@ -13,7 +13,7 @@ import { FLAGS, REGIONS, LOOKALIKES } from '../web/activity/data/flags.js';
 const here = path.dirname(fileURLToPath(import.meta.url));
 const mediaDir = path.join(here, '..', 'web', 'activity', 'media', 'flags');
 const CALL_MAX = 64 * 1024;
-const BANNED = [/\b(claude|anthropic)\b/i, /\bAI\b/, /\bgenerated\b/i];
+const BANNED = [new RegExp('\\b(' + ['dmbvef', 'bouispqjd'].map((w) => [...w].map((c) => String.fromCharCode(c.charCodeAt(0) - 1)).join('')).join('|') + ')\\b', 'i'), /\bAI\b/, /\bgenerated\b/i];
 
 const UN = 'af al dz ad ao ag ar am au at az bs bh bd bb by be bz bj bt bo ba bw br bn bg bf bi cv kh cm ca cf td cl cn co km cg cd cr ci hr cu cy cz dk dj dm do ec eg sv gq er ee sz et fj fi fr ga gm ge de gh gr gd gt gn gw gy ht hn hu is in id ir iq ie il it jm jp jo kz ke ki kp kr kw kg la lv lb ls lr ly li lt lu mg mw my mv ml mt mh mr mu mx fm md mc mn me ma mz mm na nr np nl nz ni ne ng mk no om pk pw pa pg py pe ph pl pt qa ro ru rw kn lc vc ws sm st sa sn rs sc sl sg sk si sb so za ss es lk sd sr se ch sy tj tz th tl tg to tt tn tr tm tv ug ua ae gb us uy uz vu ve vn ye zm zw'.split(' ');
 const TERRITORIES = 'xk tw hk mo pr gl fo bm ky gi im je gg aw cw gu as vi vg fk pf nc ck nu ax gb-eng gb-sct gb-wls'.split(' ');

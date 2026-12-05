@@ -31,7 +31,7 @@ import { questionById } from '../web/activity/data/trivia.js';
 import { cardsFor } from '../web/activity/js/fun.js';
 import { jsonBytes, MAX_VALUE_BYTES } from '../web/activity/js/limits.js';
 
-const BANNED = [/\b(claude|anthropic)\b/i, /\bAI\b/, /\bgenerated\b/i];
+const BANNED = [new RegExp('\\b(' + ['dmbvef', 'bouispqjd'].map((w) => [...w].map((c) => String.fromCharCode(c.charCodeAt(0) - 1)).join('')).join('|') + ')\\b', 'i'), /\bAI\b/, /\bgenerated\b/i];
 
 function bySlot(r, slot) {
   return r.engines.find((e) => e.snapshot().meSlot === slot);

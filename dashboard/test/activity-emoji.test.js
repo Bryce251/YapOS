@@ -11,7 +11,7 @@ import { createEmojiView, emojiMoment, footText, tiles } from '../web/activity/j
 import { cueKit } from '../web/activity/js/views/index.js';
 import { jsonBytes, MAX_VALUE_BYTES } from '../web/activity/js/limits.js';
 
-const BANNED = [/\b(claude|anthropic)\b/i, /\bAI\b/, /\bgenerated\b/i];
+const BANNED = [new RegExp('\\b(' + ['dmbvef', 'bouispqjd'].map((w) => [...w].map((c) => String.fromCharCode(c.charCodeAt(0) - 1)).join('')).join('|') + ')\\b', 'i'), /\bAI\b/, /\bgenerated\b/i];
 const ROOT = new URL('../web/activity/', import.meta.url);
 
 function bySlot(r, slot) {

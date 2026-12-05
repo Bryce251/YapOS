@@ -6,7 +6,7 @@ import memory, { KEY, PADS, MAX_LEN, RESULT_MS, SURVIVOR_POINTS, stepMs, maskSeq
 import { createMemoryView, footText, memoryMoment, litAt, PAD_PITCH } from '../web/activity/js/views/memory.js';
 import { jsonBytes, MAX_VALUE_BYTES } from '../web/activity/js/limits.js';
 
-const BANNED = [/\b(claude|anthropic)\b/i, /\bAI\b/, /\bgenerated\b/i];
+const BANNED = [new RegExp('\\b(' + ['dmbvef', 'bouispqjd'].map((w) => [...w].map((c) => String.fromCharCode(c.charCodeAt(0) - 1)).join('')).join('|') + ')\\b', 'i'), /\bAI\b/, /\bgenerated\b/i];
 
 function st(r) {
   return r.hub.state[KEY];

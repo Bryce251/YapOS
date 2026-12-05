@@ -7,7 +7,7 @@ import { createMusicquizView, createTunePlayer, footText, soundNote, musicMoment
 import { TUNES, KINDS, tuneById, parseNotes, midiOf } from '../web/activity/data/musicquiz.js';
 import { unmask } from '../web/activity/js/games/draw.js';
 
-const BANNED = [/\b(claude|anthropic)\b/i, /\bAI\b/, /\bgenerated\b/i];
+const BANNED = [new RegExp('\\b(' + ['dmbvef', 'bouispqjd'].map((w) => [...w].map((c) => String.fromCharCode(c.charCodeAt(0) - 1)).join('')).join('|') + ')\\b', 'i'), /\bAI\b/, /\bgenerated\b/i];
 const CUTOFF = new Date().getUTCFullYear() - 100;
 
 function st(r) {

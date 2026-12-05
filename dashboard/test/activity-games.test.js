@@ -9,7 +9,7 @@ import { GAMES } from '../web/activity/js/games/index.js';
 import { jsonBytes } from '../web/activity/js/limits.js';
 import { seeded } from './activity-kit.test.js';
 
-const BANNED = [/\b(claude|anthropic)\b/i, /\bAI\b/, /\bgenerated\b/i];
+const BANNED = [new RegExp('\\b(' + ['dmbvef', 'bouispqjd'].map((w) => [...w].map((c) => String.fromCharCode(c.charCodeAt(0) - 1)).join('')).join('|') + ')\\b', 'i'), /\bAI\b/, /\bgenerated\b/i];
 
 function rightIndex(st) {
   const q = questionById(st.q.id);

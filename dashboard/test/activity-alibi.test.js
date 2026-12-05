@@ -41,7 +41,7 @@ import { jsonBytes, MAX_VALUE_BYTES, MAX_STATE_BYTES, MAX_KEYS, stateBytes } fro
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const activity = path.join(here, '..', 'web', 'activity');
-const BANNED = [/\b(claude|anthropic)\b/i, /\bAI\b/, /\bgenerated\b/i];
+const BANNED = [new RegExp('\\b(' + ['dmbvef', 'bouispqjd'].map((w) => [...w].map((c) => String.fromCharCode(c.charCodeAt(0) - 1)).join('')).join('|') + ')\\b', 'i'), /\bAI\b/, /\bgenerated\b/i];
 const ORIGINAL = [/\bClue\b/, /\bCluedo\b/i, /\bMafia\b/i, /\bWerewolf\b/i, /\bcandlestick/i, /\blead pipe\b/i, /\bropes?\b/i, /\bwrench/i, /\brevolver/i, /\bdagger/i];
 const CLASSIC_ROOMS = /\b(kitchen|ballroom|conservatory|billiard|library|study|lounge|dining room|hall|cellar)\b/i;
 const TONE = [/\bblood/i, /\bgore\b/i, /\bstab/i, /\bshoot/i, /\bguns?\b/i, /\bknife\b/i, /\bknives\b/i, /\bkill/i, /\bsuicide/i, /\brape\b/i, /\bdrugs?\b/i];

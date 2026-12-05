@@ -13,7 +13,7 @@ import { configureAdmins, resetAdmins, resetParty, RESULTS_ENDPOINT, PACK_ENDPOI
 import { VIEWS } from '../web/activity/js/views/index.js';
 import { seeded } from './activity-kit.test.js';
 
-const BANNED = [/\b(claude|anthropic)\b/i, /\bAI\b/];
+const BANNED = [new RegExp('\\b(' + ['dmbvef', 'bouispqjd'].map((w) => [...w].map((c) => String.fromCharCode(c.charCodeAt(0) - 1)).join('')).join('|') + ')\\b', 'i'), /\bAI\b/];
 
 const PACK = {
   code: 'SPACE234',

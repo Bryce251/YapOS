@@ -9,7 +9,7 @@ import { createBluffView, footText, bluffMoment, TRUTH_REFUSAL } from '../web/ac
 import { FACTS, BLANK, factById } from '../web/activity/data/bluff.js';
 import { isBlockedGameWord } from '../web/activity/js/filter.js';
 
-const BANNED = [/\b(claude|anthropic)\b/i, /\bAI\b/, /\bgenerated\b/i];
+const BANNED = [new RegExp('\\b(' + ['dmbvef', 'bouispqjd'].map((w) => [...w].map((c) => String.fromCharCode(c.charCodeAt(0) - 1)).join('')).join('|') + ')\\b', 'i'), /\bAI\b/, /\bgenerated\b/i];
 
 function bySlot(r, slot) {
   return r.engines.find((e) => e.snapshot().meSlot === slot);

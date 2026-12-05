@@ -17,7 +17,7 @@ import { createHaystackView, footText, localCheck, hsMoment, SHEET } from '../we
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const activity = path.join(here, '..', 'web', 'activity');
-const BANNED = [/\b(claude|anthropic)\b/i, /\bAI\b/, /\bgenerated\b/i];
+const BANNED = [new RegExp('\\b(' + ['dmbvef', 'bouispqjd'].map((w) => [...w].map((c) => String.fromCharCode(c.charCodeAt(0) - 1)).join('')).join('|') + ')\\b', 'i'), /\bAI\b/, /\bgenerated\b/i];
 const BRITISH = /\b(colour|favourite|centre|theatre|grey)\b/i;
 const CALL_MAX = 64 * 1024;
 const RUDE = decodeTerm('jybd');

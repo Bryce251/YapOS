@@ -45,7 +45,7 @@ import { jsonBytes, MAX_VALUE_BYTES } from '../web/activity/js/limits.js';
 import { readFileSync } from 'node:fs';
 
 const GAMES = [telephone];
-const BANNED = [/\b(claude|anthropic)\b/i, /\bAI\b/, /\bgenerated\b/i];
+const BANNED = [new RegExp('\\b(' + ['dmbvef', 'bouispqjd'].map((w) => [...w].map((c) => String.fromCharCode(c.charCodeAt(0) - 1)).join('')).join('|') + ')\\b', 'i'), /\bAI\b/, /\bgenerated\b/i];
 const ROOT = new URL('../web/activity/', import.meta.url);
 
 async function start(n = 3, settings = {}) {

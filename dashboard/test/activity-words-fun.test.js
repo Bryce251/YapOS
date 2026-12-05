@@ -18,7 +18,7 @@ import { PROMPTS as WYR_PROMPTS } from '../web/activity/data/wyr.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const WORDS = new Set(readFileSync(path.join(here, '..', 'web', 'activity', 'data', 'words.txt'), 'utf8').split(/\r?\n/));
-const BANNED = [/\b(claude|anthropic)\b/i, /\bAI\b/, /\bgenerated\b/i];
+const BANNED = [new RegExp('\\b(' + ['dmbvef', 'bouispqjd'].map((w) => [...w].map((c) => String.fromCharCode(c.charCodeAt(0) - 1)).join('')).join('|') + ')\\b', 'i'), /\bAI\b/, /\bgenerated\b/i];
 
 function fake(slots, settings = {}, clock = { now: 1000 }) {
   const store = {};

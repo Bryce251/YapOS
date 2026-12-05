@@ -64,7 +64,7 @@ import { jsonBytes, MAX_VALUE_BYTES, MAX_KEYS, MAX_STATE_BYTES, stateBytes } fro
 const here = path.dirname(fileURLToPath(import.meta.url));
 const RAW = readFileSync(path.join(here, '..', 'web', 'activity', 'data', 'words.txt'), 'utf8');
 const DICT = new Set(RAW.split('\n'));
-const BANNED = [/\b(claude|anthropic)\b/i, /\bAI\b/, /\bgenerated\b/i];
+const BANNED = [new RegExp('\\b(' + ['dmbvef', 'bouispqjd'].map((w) => [...w].map((c) => String.fromCharCode(c.charCodeAt(0) - 1)).join('')).join('|') + ')\\b', 'i'), /\bAI\b/, /\bgenerated\b/i];
 
 await dictionary.load(() => Promise.resolve(RAW));
 

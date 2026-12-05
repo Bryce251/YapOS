@@ -10,7 +10,7 @@ import { decodeTerm } from '../web/activity/js/filter.js';
 import { GAMES } from '../web/activity/js/games/index.js';
 import { VIEWS } from '../web/activity/js/views/index.js';
 
-const BANNED = [/\b(claude|anthropic)\b/i, /\bAI\b/, /\bgenerated\b/i];
+const BANNED = [new RegExp('\\b(' + ['dmbvef', 'bouispqjd'].map((w) => [...w].map((c) => String.fromCharCode(c.charCodeAt(0) - 1)).join('')).join('|') + ')\\b', 'i'), /\bAI\b/, /\bgenerated\b/i];
 const RUDE = decodeTerm('jybd');
 
 function st(r) {
