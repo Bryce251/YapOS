@@ -31,6 +31,9 @@ import { renderLink } from './pages/link.js';
 import { renderOwner, renderOwnerUser } from './pages/owner.js';
 import { renderClans } from './pages/clans.js';
 import { renderInbox } from './pages/inbox.js';
+import { renderSafety } from './pages/safety.js';
+import { renderSafetyHelpers } from './pages/safety-helpers.js';
+import { cleanSafetyRole } from './shell.js';
 import { startInboxWatch } from './inbox-watch.js';
 import { spotlight } from './spotlight.js';
 
@@ -49,6 +52,8 @@ const TITLES = {
   'party-reports': 'Party reports',
   'party-modlog': 'Party mod log',
   'party-songs': 'Beat Drop songs',
+  safety: 'Safety reports',
+  'safety-helpers': 'Helper activity',
   owner: 'Owner panel',
   'owner-user': 'Owner panel',
   packs: 'Word packs',
@@ -79,6 +84,8 @@ const PAGES = {
   'party-reports': renderPartyReports,
   'party-modlog': renderPartyModLog,
   'party-songs': renderPartySongs,
+  safety: renderSafety,
+  'safety-helpers': renderSafetyHelpers,
   owner: renderOwner,
   'owner-user': renderOwnerUser,
   packs: renderPacks,
@@ -127,11 +134,17 @@ async function ensureUser(signal) {
     state.user = data?.user || null;
     state.partyOwner = Boolean(state.user) && data?.partyOwner === true;
     state.partyAdmin = state.partyOwner || (Boolean(state.user) && data?.partyAdmin === true);
+    state.safetyRole = state.user ? cleanSafetyRole(data?.safety) : null;
+    state.safetyHelpers = Boolean(state.user) && data?.safetyHelpers === true;
+    state.safetyOpen = state.safetyRole ? Math.max(0, Math.floor(Number(data?.safetyOpen) || 0)) : 0;
   } catch (err) {
     if (err?.status === 401) {
       state.user = null;
       state.partyOwner = false;
       state.partyAdmin = false;
+      state.safetyRole = null;
+      state.safetyHelpers = false;
+      state.safetyOpen = 0;
     }
     else throw err;
   }
@@ -245,7 +258,7 @@ async function render() {
     user: state.user,
     navigate,
     setTitle,
-    setChrome: (chrome) => shell.update({ ...chrome, user: state.user, partyOwner: state.partyOwner, partyAdmin: state.partyAdmin }),
+    setChrome: (chrome) => shell.update({ ...chrome, user: state.user, partyOwner: state.partyOwner, partyAdmin: state.partyAdmin, safetyRole: state.safetyRole, safetyHelpers: state.safetyHelpers }),
     setLeaveGuard: (guard) => {
       leaveGuard = guard;
     },

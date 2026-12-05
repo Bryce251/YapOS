@@ -12,6 +12,7 @@ import { clanActionPoll, postClanActionResults } from './clan-manage.js';
 import { botCustomBadges } from './custom-badges.js';
 import { withoutFounder } from './party-badges.js';
 import { isPartyOwner } from './party.js';
+import { postSafetySync } from './safety-bot.js';
 
 const RESULTS_LIMIT = 2 * 1024 * 1024;
 const PROFILE_UPLOAD_LIMIT = 256 * 1024;
@@ -318,6 +319,10 @@ export async function handleBot(request, env, deps, url) {
   }
   if (segs.length === 3 && segs[1] === 'clans' && segs[2] === 'joins') {
     if (method === 'POST') return postClanJoinResults(request, env, t);
+    return fail(405, 'method_not_allowed', 'That action is not allowed here.');
+  }
+  if (segs.length === 3 && segs[1] === 'safety' && segs[2] === 'sync') {
+    if (method === 'POST') return postSafetySync(request, env, t);
     return fail(405, 'method_not_allowed', 'That action is not allowed here.');
   }
   if (segs.length === 2 && segs[1] === 'seasons') {

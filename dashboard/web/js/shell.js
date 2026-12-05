@@ -43,7 +43,15 @@ export const SECTION_PATH = {
   party: '/party',
   'party-reports': '/party/reports',
   'party-modlog': '/party/modlog',
+  safety: '/safety',
+  'safety-helpers': '/safety/helpers',
 };
+
+export const SAFETY_ROLES = Object.freeze(['viewer', 'reviewer', 'manager', 'lead', 'owner']);
+
+export function cleanSafetyRole(role) {
+  return SAFETY_ROLES.includes(role) ? role : null;
+}
 
 const THEMES = [
   { id: 'light', label: 'Light', icon: 'sun' },
@@ -155,7 +163,7 @@ export function navFor(user) {
   return SITE_NAV.filter((item) => (user ? item.who !== 'guest' : item.who !== 'member'));
 }
 
-export function accountGroups({ user = null, partyOwner = false, partyAdmin = false } = {}) {
+export function accountGroups({ user = null, partyOwner = false, partyAdmin = false, safetyRole = null, safetyHelpers = false } = {}) {
   if (!user) return [];
   const handle = user.username ? String(user.username) : '';
   const mine = [
@@ -167,12 +175,14 @@ export function accountGroups({ user = null, partyOwner = false, partyAdmin = fa
     { id: 'add', label: 'Add YapOS to a server', href: ADD_BOT_URL, icon: 'plus', external: true },
   ].filter(Boolean);
   const groups = [{ id: 'you', label: 'Your account', items: mine }];
-  if (partyOwner || partyAdmin) {
-    groups.push({ id: 'staff', label: 'Staff', items: [
-      { id: 'party-reports', label: 'Party reports', href: '/party/reports', icon: 'flag', paths: ['/party/reports'] },
-      { id: 'party-modlog', label: 'Party mod log', href: '/party/modlog', icon: 'list', paths: ['/party/modlog'] },
-    ] });
-  }
+  const safety = cleanSafetyRole(safetyRole);
+  const staff = [
+    safety ? { id: 'safety', label: 'Safety reports', href: '/safety', icon: 'shield', paths: ['/safety'] } : null,
+    safetyHelpers === true ? { id: 'safety-helpers', label: 'Helper activity', href: '/safety/helpers', icon: 'chart', paths: ['/safety/helpers'] } : null,
+    partyOwner || partyAdmin ? { id: 'party-reports', label: 'Party reports', href: '/party/reports', icon: 'flag', paths: ['/party/reports'] } : null,
+    partyOwner || partyAdmin ? { id: 'party-modlog', label: 'Party mod log', href: '/party/modlog', icon: 'list', paths: ['/party/modlog'] } : null,
+  ].filter(Boolean);
+  if (staff.length) groups.push({ id: 'staff', label: 'Staff', items: staff });
   if (partyOwner) {
     groups.push({ id: 'owner', label: 'Owner', items: [
       { id: 'owner', label: 'Owner panel', href: '/owner', icon: 'gift', paths: ['/owner', '/owner/'] },
@@ -221,7 +231,7 @@ export function createSiteBar({ onLogout = defaultLogout } = {}) {
   const panel = h('div', { class: 'bar-menu', id: menuId, hidden: true, attrs: { role: 'menu', 'aria-label': 'Menu' } });
   const accountBtn = h('button', { type: 'button', class: 'bar-account', attrs: { 'aria-haspopup': 'menu', 'aria-controls': menuId, 'aria-expanded': 'false' } });
   const burger = h('button', { type: 'button', class: 'icon-btn bar-burger', title: 'Menu', attrs: { 'aria-label': 'Open menu', 'aria-haspopup': 'menu', 'aria-controls': menuId, 'aria-expanded': 'false' } }, icon('menu', { size: 20 }));
-  let view = { user: null, partyOwner: false, partyAdmin: false, current: '/', unread: 0, variant: 'plain' };
+  let view = { user: null, partyOwner: false, partyAdmin: false, safetyRole: null, safetyHelpers: false, current: '/', unread: 0, variant: 'plain' };
   let openedBy = null;
   let keyed = false;
 
@@ -470,6 +480,8 @@ export function createSiteBar({ onLogout = defaultLogout } = {}) {
         user: next.user || null,
         partyOwner: Boolean(next.user) && next.partyOwner === true,
         partyAdmin: Boolean(next.user) && (next.partyAdmin === true || next.partyOwner === true),
+        safetyRole: next.user ? cleanSafetyRole(next.safetyRole) : null,
+        safetyHelpers: Boolean(next.user) && next.safetyHelpers === true,
         current: normalizePath(next.current || pathNow()),
         unread: Math.max(0, Math.floor(Number(next.unread ?? view.unread) || 0)),
         variant: next.variant || 'plain',
@@ -494,7 +506,7 @@ export function siteHeader({ current = '', viewer = null, onLogout } = {}) {
   let seen = false;
   let off = null;
   function setUser(user) {
-    bar.update({ user, partyOwner: Boolean(user) && state.partyOwner === true, partyAdmin: Boolean(user) && state.partyAdmin === true, current: here(), variant: 'public', unread: user ? inboxUnread() : 0 });
+    bar.update({ user, partyOwner: Boolean(user) && state.partyOwner === true, partyAdmin: Boolean(user) && state.partyAdmin === true, safetyRole: user ? state.safetyRole : null, safetyHelpers: Boolean(user) && state.safetyHelpers === true, current: here(), variant: 'public', unread: user ? inboxUnread() : 0 });
     if (user && !off) {
       off = watchInboxCount((n) => {
         if (el.isConnected) seen = true;
@@ -591,11 +603,11 @@ export function createShell({ onLogout }) {
     setUnread(n) {
       bar.setUnread(n);
     },
-    update({ variant, section, server, user, partyOwner = false, partyAdmin = false, crumbs: trail }) {
+    update({ variant, section, server, user, partyOwner = false, partyAdmin = false, safetyRole = null, safetyHelpers = false, crumbs: trail }) {
       const plain = variant === 'plain';
       const here = currentPath({ section, server });
       root.classList.toggle('shell-plain', plain);
-      bar.update({ user, partyOwner, partyAdmin, current: here, variant: plain ? 'plain' : 'server' });
+      bar.update({ user, partyOwner, partyAdmin, safetyRole, safetyHelpers, current: here, variant: plain ? 'plain' : 'server' });
       replace(root.querySelector('.topbar-brand'), ...(plain ? [brand({ href: '/servers' })] : []));
       replace(navSlot, plain ? bar.nav : null);
       replace(topRight, bar.actions);

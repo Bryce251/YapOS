@@ -4,6 +4,9 @@ export const state = {
   user: null,
   partyOwner: false,
   partyAdmin: false,
+  safetyRole: null,
+  safetyHelpers: false,
+  safetyOpen: 0,
   userChecked: false,
   servers: null,
   serversAt: 0,
@@ -60,6 +63,9 @@ export function forgetAll() {
   state.user = null;
   state.partyOwner = false;
   state.partyAdmin = false;
+  state.safetyRole = null;
+  state.safetyHelpers = false;
+  state.safetyOpen = 0;
   state.servers = null;
   state.serversAt = 0;
   state.details.clear();

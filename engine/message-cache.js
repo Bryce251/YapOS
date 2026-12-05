@@ -142,6 +142,24 @@ export function createMessageCache(options = {}) {
     return out;
   }
 
+  function recent(channelId, { limit = 3, before = null } = {}) {
+    const set = byChannel.get(channelId);
+    const want = Math.max(0, Math.floor(Number(limit) || 0));
+    if (!set || !want) return [];
+    const ids = [...set];
+    let end = ids.length;
+    if (before) {
+      const at = ids.indexOf(before);
+      if (at >= 0) end = at;
+    }
+    const out = [];
+    for (let i = end - 1; i >= 0 && out.length < want; i--) {
+      const e = byId.get(ids[i]);
+      if (e && !expired(e)) out.push(copy(e));
+    }
+    return out.reverse();
+  }
+
   function clearServer(sid) {
     for (const [id, e] of byId) if (e.serverId === sid) drop(id);
   }
@@ -165,6 +183,7 @@ export function createMessageCache(options = {}) {
     update,
     take,
     takeMany,
+    recent,
     clearServer,
     clearChannel,
     clear,

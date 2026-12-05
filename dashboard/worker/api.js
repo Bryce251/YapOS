@@ -28,6 +28,8 @@ import { activityWarningsRoute } from './party-mod.js';
 import { getBlockedPublic, blockedWordsRoute, blockedPatternsRoute } from './party-blocked.js';
 import { parseDays, readStats } from './server-stats.js';
 import { songsRoute, activitySongsRoute } from './songs.js';
+import { safetyRoute, safetyMeFields } from './safety.js';
+import { safetyHelpersRoute } from './safety-helpers.js';
 import { enqueue, freshGrant, recentDenial, expireJobs, JOB_TIMEOUT, SERVER_JOB_TYPES } from './jobs.js';
 
 const SERVERS_TTL = 2 * MINUTE;
@@ -526,8 +528,11 @@ export async function handleApi(request, env, deps, url) {
 
   if (n === 1 && route[0] === 'me' && readOnly) {
     const role = await partyRole(env, session.user_id);
-    return json({ user: await withAvatar(env.DB, publicUser(session)), partyOwner: role === 'owner', partyAdmin: Boolean(role) });
+    const safety = await safetyMeFields(env, session.user_id);
+    return json({ user: await withAvatar(env.DB, publicUser(session)), partyOwner: role === 'owner', partyAdmin: Boolean(role), ...safety });
   }
+  if (route[0] === 'safety' && route[1] === 'helpers') return safetyHelpersRoute(request, env, session, route, url, t);
+  if (route[0] === 'safety') return safetyRoute(request, env, session, route, url, t);
   if (n === 2 && route[0] === 'me' && route[1] === 'profile-visibility') return visibilityRoute(request, env, session, t);
   if (n === 2 && route[0] === 'me' && route[1] === 'profile-look') return lookRoute(request, env, session, t);
   if (n === 2 && route[0] === 'me' && route[1] === 'profile-banner') return bannerRoute(request, env, session, t);

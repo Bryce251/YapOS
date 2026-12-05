@@ -12,6 +12,8 @@ export const ROUTES = [
   { name: 'party-modlog', pattern: new RegExp('^/party/modlog$'), keys: [], private: true },
   { name: 'party-songs', pattern: new RegExp('^/party/songs$'), keys: [], private: true },
   { name: 'party-leaderboard', pattern: new RegExp('^/party/leaderboard$'), keys: [], private: false },
+  { name: 'safety', pattern: new RegExp('^/safety$'), keys: [], private: true },
+  { name: 'safety-helpers', pattern: new RegExp('^/safety/helpers$'), keys: [], private: true },
   { name: 'owner', pattern: new RegExp('^/owner$'), keys: [], private: true },
   { name: 'owner-user', pattern: new RegExp(`^/owner/${UUID}$`), keys: ['id'], private: true },
   { name: 'packs', pattern: new RegExp('^/packs$'), keys: [], private: true },

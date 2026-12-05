@@ -146,8 +146,10 @@ function helpView(engine, sid, asked) {
   }));
   const opts = list.map((a) => ({ label: a.meta.name, value: a.meta.id, emoji: a.meta.icon, description: a.meta.description.slice(0, 100) }));
   const verifyTip = engine.apps.has('verify') ? '\n🛂 New members should prove they are real first? **/help verify** shows how to set up a verification gate, step by step.' : '';
+  const safetyNote = engine.apps.get('safety')?.def?.helpNote;
+  const safetyTip = typeof safetyNote === 'string' && safetyNote ? `\n${safetyNote}` : '';
   return {
-    embeds: [card({ title: '❔ YapOS help', body: `Every app has one main command that opens a panel. Many also take typed shortcuts, like \`/mod timeout @sam 10m spam\`.\n**/yap** understands plain words: \`/yap timeout @sam 10m\`, \`/yap welcome\`.${verifyTip}`, fields, color: 'info' })],
+    embeds: [card({ title: '❔ YapOS help', body: `Every app has one main command that opens a panel. Many also take typed shortcuts, like \`/mod timeout @sam 10m spam\`.\n**/yap** understands plain words: \`/yap timeout @sam 10m\`, \`/yap welcome\`.${verifyTip}${safetyTip}`, fields, color: 'info' })],
     components: [select(cid('helppick'), opts.slice(0, 25), { placeholder: 'Pick an app for details' })],
     fallbackComponents: rows(list.slice(0, 20).map((a) => button(a.meta.name, cid('helpapp', a.meta.id), 'secondary', a.meta.icon))),
   };

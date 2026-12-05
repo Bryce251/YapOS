@@ -850,3 +850,103 @@ CREATE TABLE IF NOT EXISTS party_song_flags (
   id TEXT PRIMARY KEY,
   mature INTEGER NOT NULL DEFAULT 0
 );
+
+CREATE TABLE IF NOT EXISTS safety_flags (
+  id TEXT PRIMARY KEY,
+  server_id TEXT NOT NULL,
+  server_name TEXT,
+  channel_id TEXT NOT NULL,
+  channel_name TEXT,
+  message_id TEXT NOT NULL UNIQUE,
+  author_id TEXT,
+  author_name TEXT,
+  content TEXT NOT NULL,
+  edited_content TEXT,
+  edited_at INTEGER,
+  files TEXT NOT NULL DEFAULT '[]',
+  matches TEXT NOT NULL DEFAULT '[]',
+  cat TEXT NOT NULL,
+  level TEXT NOT NULL DEFAULT 'normal',
+  context TEXT NOT NULL DEFAULT '{"before":[],"after":[]}',
+  repeats INTEGER NOT NULL DEFAULT 0,
+  deleted_at INTEGER,
+  deleted_how TEXT,
+  status TEXT NOT NULL DEFAULT 'open',
+  status_by TEXT,
+  status_name TEXT,
+  status_at INTEGER,
+  note TEXT,
+  sent_at INTEGER NOT NULL,
+  created INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS safety_flags_created ON safety_flags (created, id);
+CREATE INDEX IF NOT EXISTS safety_flags_status ON safety_flags (status, created);
+CREATE INDEX IF NOT EXISTS safety_flags_server ON safety_flags (server_id, created);
+CREATE INDEX IF NOT EXISTS safety_flags_cat ON safety_flags (cat, created);
+CREATE INDEX IF NOT EXISTS safety_flags_author ON safety_flags (author_id, created);
+
+CREATE TABLE IF NOT EXISTS safety_keywords (
+  id TEXT PRIMARY KEY,
+  cat TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  text TEXT NOT NULL,
+  key TEXT NOT NULL UNIQUE,
+  mode TEXT NOT NULL DEFAULT 'word',
+  level TEXT NOT NULL DEFAULT 'normal',
+  unless TEXT NOT NULL DEFAULT '[]',
+  plural INTEGER NOT NULL DEFAULT 1,
+  enabled INTEGER NOT NULL DEFAULT 1,
+  seed INTEGER NOT NULL DEFAULT 0,
+  added_by TEXT NOT NULL,
+  added_name TEXT,
+  created INTEGER NOT NULL,
+  updated INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS safety_people (
+  user_id TEXT PRIMARY KEY,
+  role TEXT NOT NULL,
+  added_by TEXT NOT NULL,
+  added_name TEXT,
+  created INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS safety_state (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL,
+  updated INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS safety_helpers (
+  user_id TEXT PRIMARY KEY,
+  name TEXT,
+  last_message_at INTEGER,
+  last_voice_at INTEGER,
+  added_by TEXT NOT NULL,
+  added_name TEXT,
+  created INTEGER NOT NULL,
+  updated INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS safety_activity (
+  server_id TEXT NOT NULL,
+  user_id TEXT NOT NULL,
+  hour INTEGER NOT NULL,
+  messages INTEGER NOT NULL DEFAULT 0,
+  voice_seconds INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (server_id, user_id, hour)
+);
+CREATE INDEX IF NOT EXISTS safety_activity_hour ON safety_activity (server_id, hour);
+
+CREATE TABLE IF NOT EXISTS safety_access_log (
+  id TEXT PRIMARY KEY,
+  actor_id TEXT NOT NULL,
+  actor_name TEXT,
+  area TEXT NOT NULL,
+  action TEXT NOT NULL,
+  target TEXT,
+  detail TEXT,
+  created INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS safety_access_log_created ON safety_access_log (created, id);
+CREATE INDEX IF NOT EXISTS safety_access_log_actor ON safety_access_log (actor_id, area, action, created);

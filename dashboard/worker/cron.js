@@ -18,6 +18,7 @@ import { avatarCleanupStatements } from './avatar-store.js';
 import { chunkCleanupStatements } from './image-chunks.js';
 import { likesCleanupStatements } from './profile-likes.js';
 import { songCleanupStatements } from './songs.js';
+import { safetyCleanup } from './safety-bot.js';
 
 export const PUBLIC_STALE = 2 * HOUR;
 export const SNAPSHOT_STALE = DAY;
@@ -74,5 +75,6 @@ export async function cleanup(db, t) {
   const season = await awardMonth(db, t).catch(() => ({ awarded: 0 }));
   removed.partySeasonAwards = season.awarded;
   removed.partyPointsMonth = await monthCleanup(db, t).catch(() => 0);
+  Object.assign(removed, await safetyCleanup(db, t).catch(() => ({})));
   return removed;
 }
