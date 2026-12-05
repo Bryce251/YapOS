@@ -1,7 +1,8 @@
 import { h, plural } from './dom.js';
 import { sendDaily, dailyTop, cachedTop, DAILY_KINDS } from '../admin.js';
 
-export const DAILY_NAMES = Object.freeze({ hive: 'Letter Hive', scramble: 'Scramble Race' });
+export const DAILY_NAMES = Object.freeze({ hive: 'Letter Hive', scramble: 'Scramble Race', haystack: 'Haystack' });
+export const DAILY_ANSWERS = Object.freeze({ haystack: 15 });
 export const TOP_SHOW = 10;
 export const PLAYS_KEEP = 8;
 
@@ -58,7 +59,7 @@ export function noteDaily(kind, date, data = {}) {
   const user = data.user && data.user.id ? { id: String(data.user.id), name: data.user.name || 'Player', username: data.user.username || null } : was ? was.user : null;
   const next = { kind, date, user, words: was ? was.words : [], answers: was ? was.answers : [], ms: was ? was.ms : 0, state: 'idle', result: null };
   if (Array.isArray(data.words)) next.words = data.words.filter((w) => typeof w === 'string').slice(0, 200);
-  if (Array.isArray(data.answers)) next.answers = data.answers.map((a) => (typeof a === 'string' ? a : '')).slice(0, 5);
+  if (Array.isArray(data.answers)) next.answers = data.answers.map((a) => (typeof a === 'string' ? a : '')).slice(0, DAILY_ANSWERS[kind] || 5);
   if (Number.isFinite(data.ms)) next.ms = Math.max(0, Math.round(data.ms));
   plays.delete(key);
   plays.set(key, next);
@@ -107,8 +108,11 @@ export function streakText(n) {
 export function myLine(p) {
   if (!p) return null;
   if (p.state === 'sending') return { tone: 'wait', text: 'Saving your daily score…' };
-  if (p.state === 'empty') return { tone: 'muted', text: p.kind === 'hive' ? 'Find at least one word to get on today’s board.' : 'Solve at least one word to get on today’s board.' };
+  if (p.state === 'empty') return { tone: 'muted', text: p.kind === 'hive' ? 'Find at least one word to get on today’s board.' : p.kind === 'haystack' ? 'Give at least one answer to get on today’s board.' : 'Solve at least one word to get on today’s board.' };
   if (p.state === 'error') return { tone: 'bad', text: "Your daily score didn't save this time. Your game still counts here!" };
+  if (p.state === 'done' && p.result && p.result.already) {
+    return { tone: 'muted', text: `You already played today's Haystack. Your score: ${Math.max(0, Math.round(Number(p.result.score) || 0))}. New prompts tomorrow!` };
+  }
   if (p.state === 'done' && p.result) {
     const r = p.result;
     const rank = r.rank ? ` · #${r.rank} today` : '';

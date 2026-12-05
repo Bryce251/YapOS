@@ -3,7 +3,7 @@ import { joinButton } from './lobby.js';
 import { board, standings, fmt } from './board.js';
 import { burstFrom } from './juice.js';
 import { createDailyBox, finishDaily } from './daily.js';
-import { partyXp, PARTY_XP_DAY, partyShards, placeShards, PARTY_SHARDS_PLAY, PARTY_SHARDS_WIN, PARTY_SHARDS_PREDICTION, PARTY_PLACE_MIN, PARTY_STREAK_STEP, PARTY_STREAK_MAX } from '../admin.js';
+import { DAILY_KINDS, partyXp, PARTY_XP_DAY, partyShards, placeShards, PARTY_SHARDS_PLAY, PARTY_SHARDS_WIN, PARTY_SHARDS_PREDICTION, PARTY_PLACE_MIN, PARTY_STREAK_STEP, PARTY_STREAK_MAX } from '../admin.js';
 import { tourModel, tourCard } from './tournament.js';
 import { predictResultsModel, predictResults } from './predict.js';
 import { createReplayStrip, REPLAY_GAMES } from './replay.js';
@@ -102,7 +102,7 @@ export function resultsModel(snap, games) {
     tour: tourModel(snap, games),
     picks: predictResultsModel(snap),
     note: last && typeof last.note === 'string' && last.note ? last.note : null,
-    daily: last && typeof last.daily === 'string' && (last.game === 'hive' || last.game === 'scramble') ? { kind: last.game, date: last.daily } : null,
+    daily: last && typeof last.daily === 'string' && DAILY_KINDS.includes(last.game) ? { kind: last.game, date: last.daily } : null,
   };
 }
 

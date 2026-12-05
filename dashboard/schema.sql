@@ -950,3 +950,17 @@ CREATE TABLE IF NOT EXISTS safety_access_log (
 );
 CREATE INDEX IF NOT EXISTS safety_access_log_created ON safety_access_log (created, id);
 CREATE INDEX IF NOT EXISTS safety_access_log_actor ON safety_access_log (actor_id, area, action, created);
+
+CREATE TABLE IF NOT EXISTS party_haystack_counts (
+  prompt TEXT NOT NULL,
+  answer TEXT NOT NULL,
+  n INTEGER NOT NULL DEFAULT 0,
+  updated INTEGER NOT NULL,
+  PRIMARY KEY (prompt, answer)
+);
+
+CREATE TABLE IF NOT EXISTS party_haystack_plays (
+  prompt TEXT PRIMARY KEY,
+  plays INTEGER NOT NULL DEFAULT 0,
+  updated INTEGER NOT NULL
+);

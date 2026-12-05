@@ -39,6 +39,10 @@ export const GAME_NAMES = Object.freeze({
   beatdrop: 'Beat Drop',
   closest: 'Closest Guess',
   namefive: 'Name 5',
+  haystack: 'Haystack',
+  flags: 'Flag Spotter',
+  alibi: 'Midnight Alibi',
+  pitch: 'Frankenpitch',
 });
 export const ART_SCALE = 2;
 const FILTERS = [['open', 'Open'], ['dismissed', 'Dismissed'], ['all', 'All']];

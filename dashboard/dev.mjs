@@ -675,7 +675,7 @@ export function seedSeason(db, t = Date.now()) {
   db.raw.prepare('INSERT INTO season_history (month, boards, updated) VALUES (?, ?, ?) ON CONFLICT (month) DO NOTHING').run(month, JSON.stringify({ xp, shards }), t);
 }
 
-export const DEV_LEADERBOARD_GAMES = ['trivia', 'draw', 'chain', 'wyr', 'odd', 'telephone', 'scramble', 'hive', 'emoji', 'hottakes', 'truths', 'reflex', 'bluff', 'pixel', 'higherlower', 'hangman', 'story', 'musicquiz', 'sketchduel', 'typerace', 'memory', 'beatdrop', 'closest', 'namefive'];
+export const DEV_LEADERBOARD_GAMES = ['trivia', 'draw', 'chain', 'wyr', 'odd', 'telephone', 'scramble', 'hive', 'emoji', 'hottakes', 'truths', 'reflex', 'bluff', 'pixel', 'higherlower', 'hangman', 'story', 'musicquiz', 'sketchduel', 'typerace', 'memory', 'beatdrop', 'closest', 'namefive', 'haystack', 'flags', 'alibi', 'pitch'];
 
 export const DEV_CHEATER_ID = 'de7e0000-0000-4000-8000-0000000000d0';
 

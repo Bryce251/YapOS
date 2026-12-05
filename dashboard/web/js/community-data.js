@@ -26,6 +26,10 @@ export const PARTY_GAMES = Object.freeze({
   beatdrop: { name: 'Beat Drop', emoji: '🥁' },
   typerace: { name: 'Typing Race', emoji: '⌨️' },
   memory: { name: 'Memory Chain', emoji: '💡' },
+  haystack: { name: 'Haystack', emoji: '🌾' },
+  flags: { name: 'Flag Spotter', emoji: '🗺️' },
+  alibi: { name: 'Midnight Alibi', emoji: '🕯️' },
+  pitch: { name: 'Frankenpitch', emoji: '📣' },
 });
 
 export const PARTY_BADGE_COUNTERS = Object.freeze([

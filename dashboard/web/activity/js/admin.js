@@ -9,13 +9,13 @@ export const ADMIN_REFRESH_MS = 60000;
 export const ADMIN_RETRY_MS = 5000;
 export const ADMIN_TRACK_MAX = 400;
 export const REPORTS_ENDPOINT = '/api/activity/reports';
-export const REPORT_GAMES = Object.freeze(['draw', 'odd', 'telephone', 'sketchduel', 'pixel']);
+export const REPORT_GAMES = Object.freeze(['draw', 'odd', 'telephone', 'sketchduel', 'pixel', 'pitch']);
 export const REPORT_STROKES = 200;
 export const REPORT_INK_CHARS = 16000;
 export const REPORT_NAME_MAX = 64;
 export const REPORT_WORD_MAX = 80;
 export const REPORT_SENT_MAX = 200;
-export const TEXT_REPORT_GAMES = Object.freeze(['draw', 'hottakes', 'truths', 'telephone', 'chain', 'bluff', 'story']);
+export const TEXT_REPORT_GAMES = Object.freeze(['draw', 'hottakes', 'truths', 'telephone', 'chain', 'bluff', 'story', 'pitch']);
 export const REPORT_TEXT_MAX = 300;
 export const REPORT_CONTEXT_MAX = 200;
 export const REPORT_REASONS = Object.freeze(['rude', 'spam', 'cheating', 'other']);
@@ -413,7 +413,7 @@ export async function sendTextReport(input) {
 }
 
 export const RESULTS_ENDPOINT = '/api/activity/results';
-export const RESULT_GAMES = Object.freeze(['trivia', 'draw', 'chain', 'wyr', 'odd', 'telephone', 'scramble', 'hive', 'emoji', 'hottakes', 'truths', 'reflex', 'bluff', 'pixel', 'higherlower', 'sketchduel', 'story', 'hangman', 'musicquiz', 'typerace', 'memory', 'beatdrop', 'closest', 'namefive']);
+export const RESULT_GAMES = Object.freeze(['trivia', 'draw', 'chain', 'wyr', 'odd', 'telephone', 'scramble', 'hive', 'emoji', 'hottakes', 'truths', 'reflex', 'bluff', 'pixel', 'higherlower', 'sketchduel', 'story', 'hangman', 'musicquiz', 'typerace', 'memory', 'beatdrop', 'closest', 'namefive', 'haystack', 'flags', 'alibi', 'pitch']);
 export const RESULT_PLAYERS_MAX = 16;
 export const RESULT_SCORE_MAX = 1000000;
 export const RESULT_EXTRA_KEYS = 8;
@@ -434,7 +434,9 @@ export const PARTY_PAY_MAX = 10000;
 export const PREDICTIONS_MAX = 16;
 export const DAILY_ENDPOINT = '/api/activity/daily';
 export const DAILY_TOP_ENDPOINT = '/api/activity/daily/top';
-export const DAILY_KINDS = Object.freeze(['hive', 'scramble']);
+export const DAILY_KINDS = Object.freeze(['hive', 'scramble', 'haystack']);
+export const HAYSTACK_DAILY_ANSWERS = 15;
+export const HAYSTACK_ANSWER_MAX = 32;
 export const DAILY_ROUNDS = 5;
 export const DAILY_WORDS_MAX = 200;
 export const DAILY_TOP_MAX = 20;
@@ -487,7 +489,7 @@ async function getJson(url) {
   }
 }
 
-async function postJson(url, body) {
+async function postJson(url, body, opts = {}) {
   if (typeof env.fetch !== 'function') return null;
   try {
     const res = await env.fetch(url, {
@@ -496,6 +498,14 @@ async function postJson(url, body) {
       headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
     });
+    if (res && opts.conflict && res.status === 409) {
+      try {
+        const out = await res.json();
+        return out && typeof out === 'object' ? { ...out, conflict: true } : null;
+      } catch {
+        return null;
+      }
+    }
     if (!res || !res.ok) return null;
     try {
       const out = await res.json();
@@ -736,6 +746,15 @@ export function dailyBody(input) {
     if (!words.length) return null;
     return { date: x.date, kind: 'hive', user, words, ms };
   }
+  if (x.kind === 'haystack') {
+    const src = Array.isArray(x.answers) ? x.answers : [];
+    const answers = [];
+    for (let i = 0; i < HAYSTACK_DAILY_ANSWERS; i += 1) {
+      answers.push(typeof src[i] === 'string' ? src[i].trim().slice(0, HAYSTACK_ANSWER_MAX).trim() : '');
+    }
+    if (!answers.some(Boolean)) return null;
+    return { date: x.date, kind: 'haystack', user, answers, ms };
+  }
   const answers = [];
   const src = Array.isArray(x.answers) ? x.answers : [];
   for (let i = 0; i < DAILY_ROUNDS; i += 1) {
@@ -749,9 +768,14 @@ export function dailyBody(input) {
 export async function sendDaily(input) {
   const body = dailyBody(input);
   if (!body) return null;
-  const out = await postJson(DAILY_ENDPOINT, body);
+  const out = await postJson(DAILY_ENDPOINT, body, { conflict: body.kind === 'haystack' });
   if (!out) return null;
   const num = (v) => (v !== null && v !== undefined && Number.isFinite(Number(v)) ? Math.max(0, Math.round(Number(v))) : null);
+  if (out.conflict) {
+    if (out.error !== 'already_played') return null;
+    const kept = num(out.best) ?? 0;
+    return { score: kept, best: kept, rank: null, streak: null, already: true };
+  }
   topCache.delete(body.kind);
   const score = num(out.score) ?? 0;
   const best = num(out.best);

@@ -6,6 +6,7 @@ import { activityAdminsRoute, partyRoute, isPartyOwner } from './party.js';
 import { postActivityReport, partyStaffRoute, partyRole } from './reports.js';
 import { postResults } from './party-results.js';
 import { dailyRoute } from './party-daily.js';
+import { haystackRoute } from './party-haystack.js';
 import { packsRoute, getPublicPack } from './party-packs.js';
 import { browsePacks, packReportsRoute } from './pack-browse.js';
 import { getPublicProfile, visibilityRoute, publicHandles } from './public-profiles.js';
@@ -470,6 +471,7 @@ export async function handleApi(request, env, deps, url) {
     if (segs[2] === 'songs') return activitySongsRoute(request, env, segs, url, t);
     if (segs[2] === 'warnings') return activityWarningsRoute(request, env, segs, url, t);
     if (segs[2] === 'daily') return dailyRoute(request, env, segs, url, t);
+    if (segs[2] === 'haystack') return haystackRoute(request, env, segs, url, t);
     if (segs.length === 4 && segs[2] === 'pack') return getPublicPack(request, env, segs[3], t);
     if (segs.length === 4 && segs[2] === 'profile') return getPartyProfile(request, env, segs[3], t);
     if (isActivityAuthPath(segs)) return activityAuthRoute(request, env, segs, t) || fail(404, 'not_found', "That page of the dashboard doesn't exist.");

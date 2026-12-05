@@ -45,6 +45,10 @@ export const LIMITS = {
   songsStaff: 60,
   songsPublic: 120,
   songAudio: 60,
+  haystack: 120,
+  haystackPost: 20,
+  haystackPrompt: 3,
+  haystackAll: 600,
 };
 
 export async function hit(db, key, limit, t, weight = 1) {

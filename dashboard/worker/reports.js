@@ -9,8 +9,8 @@ import { cheatReportAlert } from './party-cheats.js';
 import { cleanDuration, banLive, activeBan, activeBanIds, banTermStatements, logModAction, actorName, personName, sendWarning, warningRows, warningsOut, listModLog, BAN_DURATION_NAMES } from './party-mod.js';
 import { REPLAY_VERSION, REPLAY_EVENTS, REPLAY_CHARS, REPLAY_AUTHORS, REPLAY_MAX_MS, PIXEL_CELLS, PIXEL_CODES, SOLO_GAMES, inkMatches, pixelMismatch } from '../web/activity/js/games/replayformat.js';
 
-export const REPORT_GAMES = new Set(['draw', 'odd', 'telephone', 'sketchduel', 'pixel']);
-export const TEXT_GAMES = new Set(['draw', 'odd', 'telephone', 'hottakes', 'truths', 'chain', 'emoji', 'scramble', 'trivia', 'wyr', 'hive', 'bluff', 'story', 'hangman']);
+export const REPORT_GAMES = new Set(['draw', 'odd', 'telephone', 'sketchduel', 'pixel', 'pitch']);
+export const TEXT_GAMES = new Set(['draw', 'odd', 'telephone', 'hottakes', 'truths', 'chain', 'emoji', 'scramble', 'trivia', 'wyr', 'hive', 'bluff', 'story', 'hangman', 'pitch']);
 export const REPORT_KINDS = new Set(['drawing', 'text']);
 export const TEXT_MAX = 300;
 export const CONTEXT_MAX = 200;

@@ -7,6 +7,7 @@ import { KEY as TEL_KEY, seatInk as telInk, chainAt, drawingId as telId, entryKe
 import { KEY as DUEL_KEY, seatInk as duelInk, drawingId as duelId } from '../games/sketchduel.js';
 import { KEY as PIXEL_KEY, SIZE as PIXEL_SIZE, PALETTE, EMPTY, readGrid, drawingId as pixelId } from '../games/pixel.js';
 import { decodeInk } from './replay.js';
+import { gameById } from '../games/index.js';
 
 export const HOLD_KEEP = 24;
 export const HOLD_SCALE = 0.3;
@@ -16,7 +17,7 @@ export const HOLD_TITLE_MOD = 'Hidden for others';
 export const HOLD_TITLE_MINE = 'Your drawing was hidden';
 export const HOLD_NOTE_MOD = 'Players see a blank page. Only Party mods can see these.';
 export const HOLD_NOTE_MINE = 'Someone reported it, so it is hidden for everyone else. Only you and Party mods can see it.';
-export const HOLD_GAMES = Object.freeze(['draw', 'odd', 'telephone', 'sketchduel', 'pixel']);
+export const HOLD_GAMES = Object.freeze(['draw', 'odd', 'telephone', 'sketchduel', 'pixel', 'pitch']);
 
 function stateOf(snap, key) {
   return snap && snap.state && snap.state[key] && typeof snap.state[key] === 'object' ? snap.state[key] : null;
@@ -76,6 +77,24 @@ function duelDrawings(snap) {
   return out;
 }
 
+function genericGame(game) {
+  const g = typeof game === 'string' ? gameById(game) : null;
+  return g && typeof g.drawingsOf === 'function' ? g : null;
+}
+
+function genericDrawings(game, snap) {
+  const g = genericGame(game);
+  if (!g) return [];
+  const list = g.drawingsOf(snap);
+  const out = [];
+  for (const x of Array.isArray(list) ? list : []) {
+    if (!x || typeof x.d !== 'string' || !x.d) continue;
+    const ink = inkList(x.ink);
+    if (ink.length) out.push({ d: x.d, drawer: Number.isInteger(x.drawer) ? x.drawer : -1, ink });
+  }
+  return out;
+}
+
 function pixelDrawings(snap) {
   const st = stateOf(snap, PIXEL_KEY);
   if (!st || !Number.isInteger(st.n) || (st.phase !== 'paint' && st.phase !== 'cheer')) return [];
@@ -96,6 +115,7 @@ export function visibleDrawings(snap) {
     if (game === 'telephone') return telDrawings(snap);
     if (game === 'sketchduel') return duelDrawings(snap);
     if (game === 'pixel') return pixelDrawings(snap);
+    return genericDrawings(game, snap);
   } catch {
     return [];
   }
@@ -124,6 +144,10 @@ export function hiddenIds(snap) {
       const st = stateOf(snap, PIXEL_KEY);
       const w = st && Number.isInteger(st.w) ? st.w : 0;
       if (st && Number.isInteger(st.n)) for (let j = 0; j < w; j += 1) out.add(`pixel-${st.n}-${j}`);
+    } else {
+      const g = genericGame(game);
+      const list = g && typeof g.hiddenDrawings === 'function' ? g.hiddenDrawings(snap) : null;
+      for (const d of Array.isArray(list) ? list : []) if (typeof d === 'string' && d) out.add(d);
     }
   } catch {
     return out;

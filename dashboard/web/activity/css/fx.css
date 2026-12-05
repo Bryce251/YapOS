@@ -44,6 +44,10 @@
 [data-game="typerace"] { --fx-b: #facc15; }
 [data-game="memory"] { --fx-b: #60a5fa; }
 [data-game="beatdrop"] { --fx-b: #a78bfa; }
+[data-game="haystack"] { --fx-b: #e0b44c; }
+[data-game="flags"] { --fx-b: #38bdf8; }
+[data-game="alibi"] { --fx-b: #b91c1c; }
+[data-game="pitch"] { --fx-b: #f472b6; }
 
 .fx-backdrop {
   position: fixed;

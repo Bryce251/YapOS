@@ -8,7 +8,7 @@ import { banLive } from './party-mod.js';
 import { maskList, HIDDEN_NAME } from './hidden-names.js';
 import { isBoardOwner, notOwnerSql, useBoardOwner } from './board-owner.js';
 
-export const LEADERBOARD_GAMES = Object.freeze(['trivia', 'draw', 'chain', 'wyr', 'odd', 'telephone', 'scramble', 'hive', 'emoji', 'hottakes', 'truths', 'reflex', 'bluff', 'pixel', 'higherlower', 'hangman', 'story', 'musicquiz', 'sketchduel', 'typerace', 'memory', 'beatdrop', 'closest', 'namefive']);
+export const LEADERBOARD_GAMES = Object.freeze(['trivia', 'draw', 'chain', 'wyr', 'odd', 'telephone', 'scramble', 'hive', 'emoji', 'hottakes', 'truths', 'reflex', 'bluff', 'pixel', 'higherlower', 'hangman', 'story', 'musicquiz', 'sketchduel', 'typerace', 'memory', 'beatdrop', 'closest', 'namefive', 'haystack', 'flags', 'alibi', 'pitch']);
 export const LEADERBOARD_BOARDS = Object.freeze(['points', 'wins', 'games', 'best']);
 export const DEFAULT_POINT_CAP = 25_000;
 export const POINT_CAPS = Object.freeze({ trivia: 50_000, emoji: 30_000, musicquiz: 30_000, draw: 30_000, hive: 40_000 });

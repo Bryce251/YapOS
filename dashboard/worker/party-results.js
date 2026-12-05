@@ -9,7 +9,7 @@ import { ackSettings } from './public-profiles.js';
 import { pointsStatements, pointsCleanupStatements } from './party-leaderboard.js';
 import { detectCheats, shardsDayAlert, cheatsCleanupStatements } from './party-cheats.js';
 
-export const PARTY_GAMES = Object.freeze(['trivia', 'draw', 'chain', 'wyr', 'odd', 'telephone', 'scramble', 'hive', 'emoji', 'hottakes', 'truths', 'reflex', 'bluff', 'pixel', 'higherlower', 'hangman', 'story', 'musicquiz', 'sketchduel', 'typerace', 'memory', 'beatdrop', 'closest', 'namefive']);
+export const PARTY_GAMES = Object.freeze(['trivia', 'draw', 'chain', 'wyr', 'odd', 'telephone', 'scramble', 'hive', 'emoji', 'hottakes', 'truths', 'reflex', 'bluff', 'pixel', 'higherlower', 'hangman', 'story', 'musicquiz', 'sketchduel', 'typerace', 'memory', 'beatdrop', 'closest', 'namefive', 'haystack', 'flags', 'alibi', 'pitch']);
 export const MAX_PLAYERS = 16;
 export const MIN_COUNTED = 2;
 export const PLAY_XP = 10;

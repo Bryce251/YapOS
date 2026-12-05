@@ -8,10 +8,13 @@ import { activeBan } from './party-mod.js';
 import { dailyShardStatements, dailyShardAmounts } from './party-shards.js';
 import { maskList, HIDDEN_NAME } from './hidden-names.js';
 import { censor } from '../web/activity/js/filter.js';
+import { loadHayStats, hayTallyStatements } from './party-haystack.js';
+import { scoreDaily as scoreHaystack, dailyPrompts as haystackPrompts, DAILY_PROMPTS as HAY_PROMPTS, DAILY_PICKS as HAY_PICKS, ANSWER_MAX as HAY_ANSWER_MAX } from '../web/activity/js/games/haystack-core.js';
 import { dailyPuzzle, hiveAnswers, hiveMax, scoreHive, scoreScramble, dailyScrambleWords, dayKey, shiftDay, nextReset, isDateKey, HIVE_MAX_LETTERS, SCRAMBLE_ROUNDS } from '../web/activity/js/daily.js';
 
 export const WORDS_PATH = '/activity/data/words.txt';
-export const DAILY_KINDS = Object.freeze(['hive', 'scramble']);
+export const DAILY_KINDS = Object.freeze(['hive', 'scramble', 'haystack']);
+export const ONE_TRY_KINDS = Object.freeze(['haystack']);
 export const DAILY_BODY_LIMIT = 16 * 1024;
 export const MAX_HIVE_WORDS = 200;
 export const MAX_MS = DAY;
@@ -20,6 +23,8 @@ export const DICT_RETRY_MS = MINUTE;
 export const DAILY_KEEP_DAYS = 8;
 
 const KIND_SET = new Set(DAILY_KINDS);
+const ONE_TRY = new Set(ONE_TRY_KINDS);
+const KIND_MESSAGE = 'Pick the hive, scramble or Haystack puzzle.';
 const NAME_MAX = 64;
 
 let dictText = '';
@@ -174,12 +179,13 @@ function cleanStrings(list, max, chars, what) {
 
 export function cleanSubmission(body) {
   if (!isDateKey(body.date)) throw bad('bad_date', "The puzzle date doesn't look right.");
-  if (typeof body.kind !== 'string' || !KIND_SET.has(body.kind)) throw bad('bad_kind', 'Pick the hive or the scramble puzzle.');
+  if (typeof body.kind !== 'string' || !KIND_SET.has(body.kind)) throw bad('bad_kind', KIND_MESSAGE);
   const user = cleanUser(body.user);
   const ms = Number(body.ms);
   if (typeof body.ms !== 'number' || !Number.isFinite(ms) || ms < 0 || ms > MAX_MS) throw bad('bad_time', "Your time doesn't look right.");
   const out = { date: body.date, kind: body.kind, user, ms: Math.round(ms) };
   if (body.kind === 'hive') out.words = cleanStrings(body.words, MAX_HIVE_WORDS, HIVE_MAX_LETTERS + 2, 'words');
+  else if (body.kind === 'haystack') out.answers = cleanStrings(body.answers, HAY_PROMPTS * HAY_PICKS, HAY_ANSWER_MAX, 'answers');
   else out.answers = cleanStrings(body.answers, SCRAMBLE_ROUNDS, 32, 'answers');
   return out;
 }
@@ -205,15 +211,39 @@ async function postDaily(request, env, url, t) {
   const db = env.DB;
   const ban = await activeBan(db, sub.user.id, t);
   if (ban) return fail(403, 'banned', "You can't play the daily puzzle right now.");
-  await loadDictionary(env, url.href, t);
-  const entry = puzzleFor(day);
+  const oneTry = ONE_TRY.has(sub.kind);
+  if (oneTry) {
+    const played = await db.prepare('SELECT score FROM party_daily_scores WHERE day = ? AND kind = ? AND user_id = ?').bind(day, sub.kind, sub.user.id).first();
+    if (played) return fail(409, 'already_played', "You've already played today's Haystack. Come back tomorrow!", { best: Number(played.score) || 0 });
+  }
   let score;
   let detail;
-  if (sub.kind === 'hive') {
+  const tally = [];
+  if (sub.kind === 'haystack') {
+    const prompts = haystackPrompts(day);
+    const stats = await loadHayStats(db, prompts);
+    const statsById = {};
+    for (const p of prompts) statsById[p] = stats.get(p) || { plays: 0, counts: {} };
+    const answers = Array.from({ length: HAY_PROMPTS * HAY_PICKS }, (_, i) => (typeof sub.answers[i] === 'string' ? sub.answers[i] : ''));
+    const r = scoreHaystack(day, answers, statsById);
+    score = r.score;
+    let found = 0;
+    prompts.forEach((p, i) => {
+      const keys = [...new Set((r.hits && Array.isArray(r.hits[p]) ? r.hits[p] : []).filter((k) => typeof k === 'string' && k))];
+      found += keys.length;
+      const tried = answers.slice(i * HAY_PICKS, (i + 1) * HAY_PICKS).some((a) => a.trim());
+      if (tried) tally.push([p, Object.fromEntries(keys.map((k) => [k, 1]))]);
+    });
+    detail = { found };
+  } else if (sub.kind === 'hive') {
+    await loadDictionary(env, url.href, t);
+    const entry = puzzleFor(day);
     const r = scoreHive(sub.words, entry.puzzle, { answers: entry.answers });
     score = r.score;
     detail = { found: r.found, pangrams: r.pangrams, total: entry.answers.size, max: entry.max, words: r.words };
   } else {
+    await loadDictionary(env, url.href, t);
+    const entry = puzzleFor(day);
     const r = scoreScramble(sub.answers, entry.puzzle, { words: entry.words });
     score = r.score;
     detail = { correct: r.correct, total: r.total, right: r.right };
@@ -226,7 +256,12 @@ async function postDaily(request, env, url, t) {
   const kept = improved ? { score, ms: sub.ms } : { score: Number(old.score), ms: Number(old.ms) };
   const streak = nextStreak(streakRow, day);
   const stmts = [];
-  if (improved) {
+  if (oneTry) {
+    stmts.push(
+      db.prepare('INSERT INTO party_daily_scores (day, kind, user_id, name, username, score, ms, at) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (day, kind, user_id) DO NOTHING')
+        .bind(day, sub.kind, sub.user.id, sub.user.name, sub.user.username, score, sub.ms, t),
+    );
+  } else if (improved) {
     stmts.push(
       db.prepare('INSERT INTO party_daily_scores (day, kind, user_id, name, username, score, ms, at) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (day, kind, user_id) DO UPDATE SET name = CASE WHEN excluded.name = ? THEN party_daily_scores.name ELSE excluded.name END, username = COALESCE(excluded.username, party_daily_scores.username), score = excluded.score, ms = excluded.ms, at = excluded.at WHERE excluded.score > party_daily_scores.score OR (excluded.score = party_daily_scores.score AND excluded.ms < party_daily_scores.ms)')
         .bind(day, sub.kind, sub.user.id, sub.user.name, sub.user.username, score, sub.ms, t, HIDDEN_NAME),
@@ -240,9 +275,11 @@ async function postDaily(request, env, url, t) {
   );
   const payFrom = stmts.length;
   if (score > 0) stmts.push(...dailyShardStatements(db, sub.user.id, sub.kind, streak.streak, day, t));
+  const payTo = stmts.length;
+  for (const [p, hits] of tally) stmts.push(...hayTallyStatements(db, p, 1, hits, t));
   const done = await db.batch(stmts);
   const amounts = score > 0 ? dailyShardAmounts(streak.streak) : [];
-  const shards = (Array.isArray(done) ? done.slice(payFrom) : []).reduce((sum, r, i) => sum + (Number(r && r.meta && r.meta.changes) ? amounts[i] || 0 : 0), 0);
+  const shards = (Array.isArray(done) ? done.slice(payFrom, payTo) : []).reduce((sum, r, i) => sum + (Number(r && r.meta && r.meta.changes) ? amounts[i] || 0 : 0), 0);
   const rankRow = await db.prepare(`SELECT COUNT(*) AS n FROM party_daily_scores s WHERE s.day = ? AND s.kind = ? AND (s.score > ? OR (s.score = ? AND s.ms < ?)) AND ${offBoard('s.user_id', t)}`).bind(day, sub.kind, kept.score, kept.score, kept.ms).first();
   return json({
     ok: true,
@@ -264,7 +301,7 @@ async function getTop(request, env, url, t) {
   const limit = await hit(env.DB, await ipKey('dailyTop', clientIp(request)), LIMITS.daily, t);
   if (!limit.ok) return tooMany(limit.retryAfter);
   const kind = url.searchParams.get('kind') || 'hive';
-  if (!KIND_SET.has(kind)) throw bad('bad_kind', 'Pick the hive or the scramble puzzle.');
+  if (!KIND_SET.has(kind)) throw bad('bad_kind', KIND_MESSAGE);
   const day = dayKey(t);
   const res = await env.DB.prepare(
     `SELECT s.user_id, s.name, s.username, s.score, s.ms, k.streak, k.last_day FROM party_daily_scores s LEFT JOIN party_daily_streaks k ON k.user_id = s.user_id WHERE s.day = ? AND s.kind = ? AND ${offBoard('s.user_id', t)} ORDER BY s.score DESC, s.ms ASC, s.at ASC, s.user_id ASC LIMIT ?`,

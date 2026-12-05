@@ -794,6 +794,32 @@ img {
   line-clamp: 2;
 }
 
+.lobby-howto {
+  color: var(--text-2);
+  font-size: var(--text-sm);
+}
+
+.lobby-howto-title {
+  width: fit-content;
+  padding: 4px 0;
+  cursor: pointer;
+  font-weight: 700;
+  color: color-mix(in srgb, var(--game) 70%, var(--text));
+}
+
+.lobby-howto-title:focus-visible {
+  outline: 2px solid var(--game);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+
+.lobby-howto-list {
+  display: grid;
+  gap: 2px;
+  margin: 2px 0 0;
+  padding-left: 1.3em;
+}
+
 .lobby-hero-side {
   position: relative;
   display: flex;

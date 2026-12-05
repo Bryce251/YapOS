@@ -11,6 +11,9 @@ import { partyBlock, boardButton } from './party.js';
 
 export const TAB_KEY = 'yapos.party.tab';
 export const DAILY_INTRO = 'Everyone everywhere gets the same puzzle today. Your best score goes on the daily board and keeps your streak going.';
+export const DAILY_INTROS = Object.freeze({ haystack: 'Everyone everywhere gets the same three prompts today. You get one try, so make it count. Your score goes on the daily board and keeps your streak going.' });
+export const HOWTO_MAX = 6;
+export const HOWTO_TITLE = 'How to play';
 export const ALL_TAB = 'all';
 
 function slim(p) {
@@ -45,12 +48,33 @@ export function lobbyModel(snap, games) {
     need: spec ? Math.max(0, spec.min - playing.length) : 0,
     countdown: live ? { from: live.from, at: live.at } : null,
     totals: standings(snap.players, 'total').map((p) => ({ id: p.id, name: p.name, username: p.username || null, initials: p.initials, hue: p.hue, avatar: p.avatar || null, pts: p.pts, place: p.place, isMe: p.isMe, present: p.present, slot: p.slot })),
-    games: games.map((g) => ({ id: g.id, name: g.name, emoji: g.emoji, blurb: g.blurb, min: g.minPlayers || 1, category: g.category || null, off: offText(blockedNote(g), staff) })),
+    games: games.map((g) => ({ id: g.id, name: g.name, emoji: g.emoji, blurb: g.blurb, howTo: howToOf(g), min: g.minPlayers || 1, category: g.category || null, off: offText(blockedNote(g), staff) })),
     rounds: snap.room.round || 0,
     tour: tourSetupModel(snap, games),
     lateLocked: Boolean(snap.hostTools && snap.hostTools.lateLocked),
     party: { ...(snap.party || {}) },
   };
+}
+
+export function howToOf(game) {
+  if (!game || !Array.isArray(game.howTo)) return null;
+  const steps = game.howTo.filter((s) => typeof s === 'string' && s.trim()).slice(0, HOWTO_MAX);
+  return steps.length ? steps : null;
+}
+
+export function howToBlock(steps, { open = false, onToggle } = {}) {
+  if (!Array.isArray(steps) || !steps.length) return null;
+  return h(
+    'details',
+    {
+      class: 'lobby-howto',
+      dataset: { key: 'howto' },
+      attrs: { open: Boolean(open) },
+      on: typeof onToggle === 'function' ? { toggle: (e) => onToggle(Boolean(e && e.currentTarget ? e.currentTarget.open : false)) } : undefined,
+    },
+    h('summary', { class: 'lobby-howto-title', text: HOWTO_TITLE }),
+    h('ol', { class: 'lobby-howto-list' }, steps.map((text) => h('li', { text }))),
+  );
 }
 
 export function dailyOf(game, settings) {
@@ -333,7 +357,7 @@ function waiting(text) {
 
 export const FACES_MAX = 6;
 
-function heroBlock(m, gameMeta, popped = false) {
+function heroBlock(m, gameMeta, popped = false, howTo = {}) {
   const faces = m.playing.slice(0, FACES_MAX);
   const more = m.playing.length - faces.length;
   return h(
@@ -346,6 +370,7 @@ function heroBlock(m, gameMeta, popped = false) {
       h('p', { class: 'eyebrow-caps', text: m.tour.on ? 'Tournament' : 'Up next' }),
       h('h2', { class: ['lobby-hero-title', 'fx-display', 'is-lit', popped ? 'fx-pop' : null], text: gameMeta.name, attrs: { id: 'lobby-hero-title' } }),
       gameMeta.blurb ? h('p', { class: 'lobby-hero-blurb', text: gameMeta.blurb }) : null,
+      howToBlock(gameMeta.howTo, howTo),
     ),
     h(
       'div',
@@ -370,6 +395,7 @@ export function createLobby({ engine, toast, sfx = defaultSfx, store = defaultSt
   const el = h('section', { class: 'screen lobby', attrs: { 'aria-label': 'Lobby' } });
   const games = engine.games;
   const paint = memo(render);
+  const howOpen = new Set();
   let armed = null;
   let known = null;
   let shownPick = null;
@@ -655,7 +681,7 @@ export function createLobby({ engine, toast, sfx = defaultSfx, store = defaultSt
       twistBlock((game.settings || []).filter(isTwist), m.settings, m.isHost, setSetting),
     );
     const dailyKind = dailyOf(game, m.settings);
-    daily.show(dailyKind, { intro: DAILY_INTRO, compact: true });
+    daily.show(dailyKind, { intro: DAILY_INTROS[dailyKind] || DAILY_INTRO, compact: true });
     const gameCard = h(
       'div',
       { class: 'card glass game-card' },
@@ -682,7 +708,14 @@ export function createLobby({ engine, toast, sfx = defaultSfx, store = defaultSt
       board(m.totals, { empty: 'Play a game to get on the board.', label: 'Session scores' }),
       m.isHost && m.totals.some((t) => t.pts > 0) ? button(RESET_LABEL, { variant: 'ghost', size: 'sm', key: 'reset', on: resetTap }) : null,
     );
-    return h('div', { class: 'lobby-grid' }, heroBlock(m, gameMeta, popped), gameCard, playersCard, scoreCard);
+    const howTo = {
+      open: howOpen.has(game.id),
+      onToggle: (on) => {
+        if (on) howOpen.add(game.id);
+        else howOpen.delete(game.id);
+      },
+    };
+    return h('div', { class: 'lobby-grid' }, heroBlock(m, gameMeta, popped, howTo), gameCard, playersCard, scoreCard);
   }
 
   return {
