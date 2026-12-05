@@ -1,4 +1,4 @@
-import { HttpError, json, fail, readJson, isPlainObject, clientIp, publicOrigin } from './util.js';
+import { HttpError, json, fail, readJson, isPlainObject, clientIp, publicOrigin, MINUTE, DAY } from './util.js';
 import { hit, ipKey, tooMany, LIMITS } from './rate.js';
 import { reportIpHash } from './reports.js';
 import { promptById, answerKeys } from '../web/activity/js/games/haystack-core.js';
@@ -7,6 +7,7 @@ export const HAY_BODY_LIMIT = 4096;
 export const HAY_MAX_PLAYERS = 16;
 export const HAY_MAX_KEYS = 64;
 export const HAY_PICKS = 8;
+export const HAY_DAY_PLAYERS = 32;
 
 const BODY_FIELDS = new Set(['players', 'hits']);
 const keySets = new Map();
@@ -91,6 +92,17 @@ export async function loadHayStats(db, promptIds) {
   return out;
 }
 
+export async function hayDayRoom(db, ipHash, promptId, players, t) {
+  const day = Math.floor(t / DAY);
+  const window = (day + 1) * Math.round(DAY / MINUTE);
+  const row = await db
+    .prepare('INSERT INTO rate (key, "window", count) VALUES (?, ?, ?) ON CONFLICT (key, "window") DO UPDATE SET count = count + excluded.count RETURNING count')
+    .bind(`haystack:day:${ipHash}:${promptId}`, window, players)
+    .first();
+  const count = row ? Number(row.count) : players;
+  return { ok: count <= HAY_DAY_PLAYERS, retryAfter: Math.max(1, Math.ceil(((day + 1) * DAY - t) / 1000)) };
+}
+
 async function getStats(request, env, promptId, t) {
   const limit = await hit(env.DB, await ipKey('haystack', clientIp(request)), LIMITS.haystack, t);
   if (!limit.ok) return tooMany(limit.retryAfter);
@@ -115,6 +127,8 @@ async function postTally(request, env, promptId, t) {
   if (!all.ok) return tooMany(all.retryAfter);
   const body = await readJson(request, HAY_BODY_LIMIT);
   const tally = cleanTally(promptId, body);
+  const today = await hayDayRoom(db, ipHash, promptId, tally.players, t);
+  if (!today.ok) return tooMany(today.retryAfter, "That prompt has had plenty of answers from here today. Thanks for playing!");
   await db.batch(hayTallyStatements(db, promptId, tally.players, tally.hits, t));
   return json({ ok: true }, 201);
 }

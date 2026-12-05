@@ -8,7 +8,7 @@ import { activeBan } from './party-mod.js';
 import { dailyShardStatements, dailyShardAmounts } from './party-shards.js';
 import { maskList, HIDDEN_NAME } from './hidden-names.js';
 import { censor } from '../web/activity/js/filter.js';
-import { loadHayStats, hayTallyStatements } from './party-haystack.js';
+import { loadHayStats, hayTallyStatements, hayDayRoom } from './party-haystack.js';
 import { scoreDaily as scoreHaystack, dailyPrompts as haystackPrompts, DAILY_PROMPTS as HAY_PROMPTS, DAILY_PICKS as HAY_PICKS, ANSWER_MAX as HAY_ANSWER_MAX } from '../web/activity/js/games/haystack-core.js';
 import { dailyPuzzle, hiveAnswers, hiveMax, scoreHive, scoreScramble, dailyScrambleWords, dayKey, shiftDay, nextReset, isDateKey, HIVE_MAX_LETTERS, SCRAMBLE_ROUNDS } from '../web/activity/js/daily.js';
 
@@ -276,7 +276,7 @@ async function postDaily(request, env, url, t) {
   const payFrom = stmts.length;
   if (score > 0) stmts.push(...dailyShardStatements(db, sub.user.id, sub.kind, streak.streak, day, t));
   const payTo = stmts.length;
-  for (const [p, hits] of tally) stmts.push(...hayTallyStatements(db, p, 1, hits, t));
+  for (const [p, hits] of tally) if ((await hayDayRoom(db, ipHash, p, 1, t)).ok) stmts.push(...hayTallyStatements(db, p, 1, hits, t));
   const done = await db.batch(stmts);
   const amounts = score > 0 ? dailyShardAmounts(streak.streak) : [];
   const shards = (Array.isArray(done) ? done.slice(payFrom, payTo) : []).reduce((sum, r, i) => sum + (Number(r && r.meta && r.meta.changes) ? amounts[i] || 0 : 0), 0);

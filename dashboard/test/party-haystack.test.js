@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import { createHarness, advance, USERS } from './helpers.js';
 import { PROMPTS } from '../web/activity/data/haystack.js';
 import { answerKeys, displayOf, dailyPrompts, scoreDaily, DAILY_PROMPTS, DAILY_PICKS } from '../web/activity/js/games/haystack-core.js';
-import { cleanTally, loadHayStats } from '../worker/party-haystack.js';
+import { cleanTally, loadHayStats, HAY_DAY_PLAYERS } from '../worker/party-haystack.js';
+import { cleanTally as clientTally, RARE_KEYS_MAX } from '../web/activity/js/games/haystack-rare.js';
 import { DAILY_KINDS, ONE_TRY_KINDS } from '../worker/party-daily.js';
 
 const uid = (i) => `77777777-7777-4777-8777-${String(i).padStart(12, '0')}`;
@@ -142,6 +143,56 @@ test('tallies are rate limited per person, per prompt and overall', async () => 
   let get;
   for (let i = 0; i < 121; i += 1) get = await stats(h, P, '198.51.100.79');
   assert.equal(get.status, 429);
+});
+
+test('one place can only add so many players to a prompt each day, so rarity is hard to skew', async () => {
+  const h = party();
+  const [a, b] = answerKeys(P);
+  const full = { players: 16, hits: { [a]: 16 } };
+  assert.equal((await tally(h, P, full)).status, 201);
+  advance(h, 60 * 1000);
+  assert.equal((await tally(h, P, full)).status, 201);
+  advance(h, 60 * 1000);
+  const over = await tally(h, P, { players: 1, hits: { [b]: 1 } });
+  assert.equal(over.status, 429);
+  assert.ok(Number((await over.json()).retryAfter) > 0);
+  assert.equal((await tally(h, P2, { players: 1, hits: {} })).status, 201);
+  assert.equal((await tally(h, P, { players: 1, hits: { [b]: 1 } }, { ip: '198.51.100.90' })).status, 201);
+  let body = await (await stats(h, P)).json();
+  assert.equal(body.plays, HAY_DAY_PLAYERS + 1);
+  assert.deepEqual(body.counts, { [a]: 32, [b]: 1 });
+  advance(h, DAY);
+  assert.equal((await tally(h, P, { players: 2, hits: { [b]: 1 } })).status, 201);
+  body = await (await stats(h, P, '198.51.100.203')).json();
+  assert.equal(body.plays, HAY_DAY_PLAYERS + 3);
+  const prompts = dailyPrompts(TODAY);
+  const p0 = prompts[0];
+  const k0 = answerKeys(p0)[0];
+  const ans = dailyAnswers(TODAY, (p, keys) => (p === p0 ? [displayOf(p, keys[0])] : []));
+  const h2 = party();
+  for (let i = 0; i < HAY_DAY_PLAYERS + 4; i += 1) {
+    if (i && i % 15 === 0) advance(h2, 60 * 1000);
+    const res = await submit(h2, { date: TODAY, kind: 'haystack', user: user(100 + i), answers: ans, ms: 1000 }, '198.51.100.60');
+    assert.equal(res.status, 200, String(i));
+  }
+  const s0 = await (await stats(h2, p0)).json();
+  assert.equal(s0.plays, HAY_DAY_PLAYERS);
+  assert.equal(s0.counts[k0], HAY_DAY_PLAYERS);
+});
+
+test('a huge room still sends a tally, keeping the most found answers', () => {
+  const keys = answerKeys(P);
+  const hits = {};
+  keys.slice(0, 100).forEach((k, i) => {
+    hits[k] = i < 10 ? 3 : 1;
+  });
+  const out = clientTally(P, 16, hits);
+  assert.ok(out);
+  assert.equal(Object.keys(out.hits).length, RARE_KEYS_MAX);
+  for (const k of keys.slice(0, 10)) assert.equal(out.hits[k], 3);
+  assert.doesNotThrow(() => cleanTally(P, out));
+  assert.equal(clientTally(P, 2, { [keys[0]]: 3 }), null);
+  assert.equal(clientTally(P, 2, { nope: 1 }), null);
 });
 
 test('the daily Haystack is scored on the server with the stored counts and allows one try', async () => {

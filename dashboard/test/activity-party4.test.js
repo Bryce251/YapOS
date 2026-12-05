@@ -231,23 +231,17 @@ test('the Haystack daily uses one try with its own intro, name and answer list',
 });
 
 test('the results screen shows the daily box after a daily Haystack game', () => {
-  const snap = {
-    room: { phase: 'results', game: 'haystack', round: 1 },
+  const snap = (game, daily) => ({
+    room: { phase: 'results', game, round: 1, last: { game, daily, winners: [], at: 1 } },
     players: [],
-    last: { game: 'haystack', daily: '2026-11-12', scores: {} },
     isHost: true,
     hostName: 'Host',
     meJoined: true,
-  };
-  let m;
-  try {
-    m = resultsModel(snap, GAMES);
-  } catch {
-    m = null;
-  }
-  if (m) assert.deepEqual(m.daily, { kind: 'haystack', date: '2026-11-12' });
-  const src = read('web', 'activity', 'js', 'ui', 'results.js');
-  assert.ok(src.includes('DAILY_KINDS.includes(last.game)'));
+  });
+  assert.deepEqual(resultsModel(snap('haystack', '2026-11-12'), GAMES).daily, { kind: 'haystack', date: '2026-11-12' });
+  assert.deepEqual(resultsModel(snap('hive', '2026-11-12'), GAMES).daily, { kind: 'hive', date: '2026-11-12' });
+  assert.equal(resultsModel(snap('flags', '2026-11-12'), GAMES).daily, null);
+  assert.equal(resultsModel(snap('haystack', undefined), GAMES).daily, null);
 });
 
 test('the mod tray reads Frankenpitch drawings through the game itself', () => {

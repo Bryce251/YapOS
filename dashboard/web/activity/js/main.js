@@ -6,6 +6,7 @@ import { configureProfiles, wantProfiles } from './profiles.js';
 import { configureAdmins, refreshAdmins } from './admin.js';
 import { startBlocked } from './blocked.js';
 import { configureSongs } from './games/beatsongs.js';
+import { configureRare } from './games/haystack-rare.js';
 
 function idsOf(bridge, list) {
   const ids = (Array.isArray(list) ? list : []).map((p) => (p && typeof p === 'object' ? p.id ?? p.user_id ?? p.userId : p));
@@ -29,6 +30,7 @@ export function boot(win) {
   configureProfiles({ win });
   configureAdmins({ win });
   configureSongs({ win });
+  configureRare({ win });
   startBlocked({ win }).catch(() => false);
   const bridge = connect({ win });
   const engine = createEngine({ transport: bridge, games: GAMES });

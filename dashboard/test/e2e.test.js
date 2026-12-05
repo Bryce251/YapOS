@@ -211,7 +211,8 @@ test('an admin logs in, lists servers, opens Test Town and changes settings of s
   const fresh = await (await b.req('GET', `/api/servers/${S}`)).json();
   assert.equal(fresh.settings.levels.values.channelId, C.general);
   assert.ok(fresh.settings.levels.schema.some((f) => f.key === 'cooldownSeconds' && f.owner === true));
-  assert.ok(fresh.settings.economy.schema.every((f) => f.owner === true));
+  assert.ok(fresh.settings.economy.schema.every((f) => f.owner === true || f.key === 'robEnabled'));
+  assert.ok(fresh.settings.economy.schema.some((f) => f.key === 'robEnabled' && f.owner !== true));
   assert.equal(fresh.settings.economy.schema.some((f) => f.key === 'currencyName'), false);
 
   const noCsrf = await b.req('PATCH', `/api/servers/${S}/apps/levels`, { body: { enabled: true }, headers: { Origin: dev.url } });

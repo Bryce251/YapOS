@@ -77,7 +77,7 @@ test('the activity page works under the strict activity CSP', () => {
     }
     if (f.endsWith('.js')) {
       assert.equal(/\.style\.(?!setProperty)[a-zA-Z]+\s*=/.test(src), false, `${f} sets inline styles`);
-      const fetches = [path.join('ui', 'app.js'), path.join('js', 'dictionary.js'), path.join('js', 'profiles.js'), path.join('js', 'admin.js'), path.join('ui', 'leaderboard.js'), path.join('ui', 'profilecard.js'), path.join('js', 'account.js'), path.join('js', 'blocked.js'), path.join('ui', 'warning.js'), path.join('games', 'beatsongs.js')].some((x) => f.endsWith(x));
+      const fetches = [path.join('ui', 'app.js'), path.join('js', 'dictionary.js'), path.join('js', 'profiles.js'), path.join('js', 'admin.js'), path.join('ui', 'leaderboard.js'), path.join('ui', 'profilecard.js'), path.join('js', 'account.js'), path.join('js', 'blocked.js'), path.join('ui', 'warning.js'), path.join('games', 'beatsongs.js'), path.join('games', 'haystack-rare.js')].some((x) => f.endsWith(x));
       const remembers = { [path.join('ui', 'sfx.js')]: 'SOUND_KEY', [path.join('ui', 'lobby.js')]: 'TAB_KEY', [path.join('views', 'palette.js')]: 'RECENT_KEY', [path.join('js', 'account.js')]: 'AUTH_KEY', [path.join('ui', 'fxmode.js')]: 'FX_STORE_KEY', [path.join('views', 'beatdrop.js')]: 'OFFSET_KEY' };
       const memoryKey = Object.entries(remembers).find(([x]) => f.endsWith(x));
       assert.equal(/sessionStorage|XMLHttpRequest|WebSocket/.test(src), false, f);
@@ -240,10 +240,10 @@ test('pickerTabs counts each category and keeps existing games first', async () 
   assert.deepEqual(tabs.map((t) => t.id), ['all', 'drawing', 'words', 'quiz', 'party', 'quick']);
   assert.equal(tabs[0].count, GAMES.length);
   assert.equal(tabs.slice(1).reduce((n, t) => n + t.count, 0), GAMES.length);
-  assert.deepEqual(gamesInTab(list, 'drawing').map((g) => g.id), ['draw', 'odd', 'telephone', 'pixel', 'sketchduel']);
+  assert.deepEqual(gamesInTab(list, 'drawing').map((g) => g.id), ['draw', 'odd', 'telephone', 'pixel', 'sketchduel', 'pitch']);
   assert.deepEqual(gamesInTab(list, 'words').map((g) => g.id), ['chain', 'scramble', 'hive', 'hangman', 'namefive']);
-  assert.deepEqual(gamesInTab(list, 'quiz').map((g) => g.id), ['trivia', 'emoji', 'bluff', 'musicquiz', 'closest']);
-  assert.deepEqual(gamesInTab(list, 'party').map((g) => g.id), ['wyr', 'hottakes', 'truths', 'story']);
+  assert.deepEqual(gamesInTab(list, 'quiz').map((g) => g.id), ['trivia', 'emoji', 'bluff', 'musicquiz', 'closest', 'haystack', 'flags']);
+  assert.deepEqual(gamesInTab(list, 'party').map((g) => g.id), ['wyr', 'hottakes', 'truths', 'story', 'alibi']);
   const quick = gamesInTab(list, 'quick').map((g) => g.id);
   assert.deepEqual(quick.slice(0, 2), ['reflex', 'higherlower']);
   for (const id of ['typerace', 'memory']) assert.ok(quick.includes(id), id);
@@ -267,19 +267,19 @@ test('the picker shows category tabs with counts, arrow keys move between them a
   assert.deepEqual(tabs.map((t) => t.dataset.key), ['tab-all', 'tab-drawing', 'tab-words', 'tab-quiz', 'tab-party', 'tab-quick']);
   const { GAMES: ALL_GAMES } = await import('../web/activity/js/games/index.js');
   assert.match(text(byKey(el, 'tab-all')), new RegExp(`All\\s+${ALL_GAMES.length}`));
-  assert.match(text(byKey(el, 'tab-drawing')), /Drawing\s+5/);
+  assert.match(text(byKey(el, 'tab-drawing')), /Drawing\s+6/);
   assert.match(text(byKey(el, 'tab-quick')), new RegExp(`Quick\\s+${ALL_GAMES.filter((g) => g.category === 'quick').length}`));
   assert.equal(selectedTab(el).dataset.key, 'tab-quiz');
   assert.equal(byKey(el, 'tab-quiz').getAttribute('tabindex'), '0');
   assert.equal(byKey(el, 'tab-words').getAttribute('tabindex'), '-1');
-  assert.deepEqual(pickKeys(el), ['pick-trivia', 'pick-emoji', 'pick-bluff', 'pick-musicquiz', 'pick-closest']);
+  assert.deepEqual(pickKeys(el), ['pick-trivia', 'pick-emoji', 'pick-bluff', 'pick-musicquiz', 'pick-closest', 'pick-haystack', 'pick-flags']);
   assert.equal(byKey(el, 'pick-trivia').getAttribute('aria-checked'), 'true');
   const key = (k) => {
     selectedTab(el).dispatchEvent(new FakeEvent('keydown', { bubbles: true, key: k }));
   };
   key('ArrowRight');
   assert.equal(selectedTab(el).dataset.key, 'tab-party');
-  assert.deepEqual(pickKeys(el), ['pick-wyr', 'pick-hottakes', 'pick-truths', 'pick-story']);
+  assert.deepEqual(pickKeys(el), ['pick-wyr', 'pick-hottakes', 'pick-truths', 'pick-story', 'pick-alibi']);
   assert.equal(store.data.get('yapos.party.tab'), 'party');
   key('ArrowRight');
   key('ArrowRight');

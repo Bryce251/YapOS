@@ -24,6 +24,10 @@ import { createName5View } from './name5.js';
 import { createBeatdropView } from './beatdrop.js';
 import { createTyperaceView } from './typerace.js';
 import { createMemoryView } from './memory.js';
+import { createHaystackView } from './haystack.js';
+import { createFlagsView } from './flags.js';
+import { createAlibiView } from './alibi.js';
+import { createPitchView } from './pitch.js';
 
 function soundOf(over) {
   if (over && typeof over.play === 'function') return over;
@@ -102,6 +106,10 @@ export const VIEWS = Object.freeze({
   beatdrop: cued(createBeatdropView),
   typerace: cued(createTyperaceView),
   memory: cued(createMemoryView),
+  haystack: cued(createHaystackView),
+  flags: cued(createFlagsView),
+  alibi: cued(createAlibiView),
+  pitch: cued(createPitchView),
 });
 
 export function viewFor(id) {

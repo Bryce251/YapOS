@@ -220,6 +220,7 @@ function openRound(api, st, r) {
     at: 0,
     cur: null,
     hid: [],
+    skip: [],
     voted: [],
     res: null,
     gained: {},
@@ -298,12 +299,17 @@ function closeMake(api) {
 function openPrep(api, st, at, note = null) {
   const live = here(api);
   let i = at;
-  while (i < st.deck.length && !live.has(st.seats[st.deck[i][0]])) i += 1;
-  if (i >= st.deck.length) return openVote(api, { ...st, at: st.deck.length, cur: null });
+  const gone = [];
+  while (i < st.deck.length && !live.has(st.seats[st.deck[i][0]])) {
+    gone.push(i);
+    i += 1;
+  }
+  const skip = skipped(st).concat(gone.filter((x) => !skipped(st).includes(x)));
+  if (i >= st.deck.length) return openVote(api, { ...st, skip, at: st.deck.length, cur: null });
   const starts = api.now();
   const ends = starts + PREP_MS;
   const t = entryText((k) => api.get(k), st, st.deck[i]);
-  api.put(KEY, { ...st, phase: 'prep', at: i, cur: { n: t.n, s: t.s }, note, pass: 0, starts, ends });
+  api.put(KEY, { ...st, skip, phase: 'prep', at: i, cur: { n: t.n, s: t.s }, note, pass: 0, starts, ends });
   api.setDeadline(ends);
   return undefined;
 }
@@ -318,8 +324,16 @@ function openPitch(api, st) {
   return undefined;
 }
 
+export function skipped(st) {
+  return st && Array.isArray(st.skip) ? st.skip.filter(Number.isInteger) : [];
+}
+
+function pitched(st, i) {
+  return !skipped(st).includes(i);
+}
+
 function voters(api, st) {
-  return [...here(api)].filter((s) => st.deck.some((e) => st.seats[e[0]] !== s));
+  return [...here(api)].filter((s) => st.deck.some((e, i) => pitched(st, i) && st.seats[e[0]] !== s));
 }
 
 function curVotes(api, st) {
@@ -399,7 +413,7 @@ function drawingList(api, st) {
   const out = [];
   for (let i = 0; i <= upto; i += 1) {
     const seat = st.deck[i][2];
-    if (seat < 0) continue;
+    if (seat < 0 || !pitched(st, i)) continue;
     const d = drawingId(st.run, st.r, seat);
     if (hid.has(d) || !seatInk(get, seat, st.k).s.length) continue;
     out.push({ d, drawer: st.seats[seat], seat, i });
@@ -426,7 +440,7 @@ function seen(snap, st) {
   const out = [];
   for (let i = from; i <= to; i += 1) {
     const e = st.deck[i];
-    if (!e || e[2] < 0) continue;
+    if (!e || e[2] < 0 || !pitched(st, i)) continue;
     const d = drawingId(st.run, st.r, e[2]);
     const ink = hid.has(d) ? [] : seatInk(snap.state, e[2], st.k).s;
     if (!ink.length) continue;
@@ -461,8 +475,8 @@ const pitch = {
   blurb: 'Everyone secretly makes a product name, a sketch and a slogan. Get a random mash-up and sell it live!',
   howTo: [
     'Make three secret pieces: a product name, a quick sketch and a slogan.',
-    'The pieces get shuffled. You never pitch your own.',
-    'When it is your turn, sell your mash-up in voice before the timer runs out.',
+    'The pieces get shuffled, so you never pitch your own pieces.',
+    "When it's your turn, sell your mash-up in voice before the timer runs out.",
     'Everyone votes for the best pitch. Pitchers and the makers of their pieces score.',
   ],
   minPlayers: MIN_PLAYERS,
@@ -496,7 +510,7 @@ const pitch = {
     const st = api.get(KEY);
     if (!st || !action || typeof action.type !== 'string' || action.r !== st.r) return undefined;
     if (action.type === 'vote') {
-      if (st.phase !== 'vote' || !Number.isInteger(action.d) || action.d < 0 || action.d >= st.deck.length) return undefined;
+      if (st.phase !== 'vote' || !Number.isInteger(action.d) || action.d < 0 || action.d >= st.deck.length || !pitched(st, action.d)) return undefined;
       if (st.seats[st.deck[action.d][0]] === slot || !here(api).has(slot)) return undefined;
       const cur = curVotes(api, st);
       if (!cur || cur.votes[slot] !== undefined) return undefined;
@@ -646,6 +660,7 @@ const pitch = {
     const out = [];
     for (let i = 0; i <= upto; i += 1) {
       const e = st.deck[i];
+      if (!pitched(st, i)) continue;
       if (e[1] >= 0) {
         const t = readTexts(get, st, e[1]).n;
         if (t) out.push({ r: textRef(st.run, st.r, e[1], 'n'), author: st.seats[e[1]], text: t, context: 'Product name' });
@@ -686,6 +701,7 @@ const pitch = {
       const out = {
         i,
         presenter,
+        presenterSlot: st.seats[e[0]],
         mine: presenter.isMe,
         name: t.n,
         slogan: t.s,
@@ -718,8 +734,9 @@ const pitch = {
       cur = st.phase === 'prep' && !e.mine ? { i: e.i, presenter: e.presenter, mine: false, veiled: true } : { ...e, veiled: false };
     }
     let decks = [];
-    if (st.phase === 'vote') decks = st.deck.map((_, i) => entry(i, false));
-    if (res) decks = st.deck.map((_, i) => entry(i, true)).sort((a, b) => b.votes - a.votes || a.i - b.i);
+    const shown = st.deck.map((_, i) => i).filter((i) => pitched(st, i));
+    if (st.phase === 'vote') decks = shown.map((i) => entry(i, false));
+    if (res) decks = shown.map((i) => entry(i, true)).sort((a, b) => b.votes - a.votes || a.i - b.i);
     const gained = st.gained && typeof st.gained === 'object' ? st.gained : {};
     const canVoteAny = st.phase === 'vote' && mine !== null && present.has(mine) && !voted && myVote === null;
     return {
@@ -744,13 +761,14 @@ const pitch = {
       doneCount: done.filter((i) => present.has(st.seats[i])).length,
       needCount: st.seats.filter((s) => present.has(s)).length,
       waiting: mine !== null && seat < 0 && Array.isArray(st.wait) && st.wait.includes(mine),
+      makers: st.phase === 'make' ? st.seats.map((s, i) => ({ p: faceOf(s), done: done.includes(i) })).filter((_, i) => present.has(st.seats[i])) : [],
       at: st.at,
       total: st.deck.length,
       cur,
       decks: decks.map((x) => ({ ...x, canVote: canVoteAny && !x.mine })),
       voteKey,
       voted: Array.isArray(st.voted) ? st.voted.length : 0,
-      voters: [...present].filter((s) => st.deck.some((e) => st.seats[e[0]] !== s)).length,
+      voters: [...present].filter((s) => st.deck.some((e, i) => pitched(st, i) && st.seats[e[0]] !== s)).length,
       iVoted: voted || myVote !== null,
       myVote,
       canVote: canVoteAny,
