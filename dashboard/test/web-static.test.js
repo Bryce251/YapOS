@@ -203,7 +203,7 @@ test('no external resources and no forbidden wording', () => {
     assert.equal(/url\(/.test(fontFaces) && f.endsWith('.css'), false, `${rel(f)} loads a url()`);
     if (rel(f) === 'activity/data/words.txt') continue;
     if (rel(f).startsWith('fonts/LICENSES/')) {
-      assert.equal(new RegExp('\b(' + ['dmbvef', 'bouispqjd'].map((w) => [...w].map((c) => String.fromCharCode(c.charCodeAt(0) - 1)).join('')).join('|') + ')\b', 'i').test(src), false, rel(f));
+      assert.equal(new RegExp('\\b(' + ['dmbvef', 'bouispqjd'].map((w) => [...w].map((c) => String.fromCharCode(c.charCodeAt(0) - 1)).join('')).join('|') + ')\\b', 'i').test(src), false, rel(f));
       continue;
     }
     assert.equal(new RegExp('\\b(' + ['dmbvef', 'bouispqjd'].map((w) => [...w].map((c) => String.fromCharCode(c.charCodeAt(0) - 1)).join('')).join('|') + ')\\b', 'i').test(src), false, rel(f));
