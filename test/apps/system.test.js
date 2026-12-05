@@ -20,7 +20,7 @@ test('/menu shows the home screen as an embed card with tile buttons, V2 or not'
     assert.notEqual(ans[0].flags, 32768);
     assert.equal(ans[0].embeds[0].title, "🖥️ YapOS 1.0 'Boot'");
     assert.ok(ans[0].components.length <= 5);
-    assert.deepEqual(ans[0].components[ans[0].components.length - 1].components.map((b) => b.custom_id), ['yo:system:help', 'yo:system:apps']);
+    assert.deepEqual(ans[0].components[ans[0].components.length - 1].components.map((b) => b.custom_id), ['yo:system:help', 'yo:system:apps', 'yo:system:prefixes']);
   }
 });
 

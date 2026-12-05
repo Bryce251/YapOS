@@ -167,8 +167,8 @@ function readPath(obj, key) {
   return cur;
 }
 
-export function fieldValue(field, cfg, core) {
-  if (typeof field.read === 'function') return field.read(cfg, core);
+export function fieldValue(field, cfg, core, sid = null) {
+  if (typeof field.read === 'function') return field.read(cfg, core, sid);
   if (field.key.startsWith('core.')) return readPath(core, field.key.slice(5));
   return readPath(cfg, field.key);
 }
@@ -462,7 +462,7 @@ export function createDashboard({ engine, url, secret, fetch: fetchImpl = global
       const cfg = engine.settings.appConfig(sid, meta.id);
       const values = {};
       for (const f of fields) {
-        try { values[f.key] = jsonSafe(structuredClone(fieldValue(f, cfg, core) ?? null)); } catch { values[f.key] = null; }
+        try { values[f.key] = jsonSafe(structuredClone(fieldValue(f, cfg, core, sid) ?? null)); } catch { values[f.key] = null; }
       }
       out[meta.id] = { values, schema: fields.map((f) => withLabels(publicSchema(f, meta.defaults), f, cfg, core)) };
     }
@@ -1747,5 +1747,6 @@ export function createDashboard({ engine, url, secret, fetch: fetchImpl = global
     applyParty,
     partyStats,
     pushPartyRates,
+    markDirty(sid) { if (typeof sid === 'string' && SERVER_ID.test(sid)) state.dirty.add(sid); },
   };
 }

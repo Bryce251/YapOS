@@ -21,6 +21,16 @@ const AFK_REASON_MAX = 100;
 const AFK_LINKS = 10;
 const AFK_REPLY_GAP_MS = 10 * 60_000;
 const AFK_NOTE_TTL_MS = 30_000;
+const AFK_SCHEDULE_MAX = 5;
+const ALL_DAYS = [0, 1, 2, 3, 4, 5, 6];
+const WEEKDAYS = [1, 2, 3, 4, 5];
+const WEEKENDS = [0, 6];
+const DAY_SHORT = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+const SCHEDULE_CLOCK = /^([01]\d|2[0-3]):([0-5]\d)$/;
+const TIME_TOKEN = String.raw`(?:noon|midday|midnight|\d{1,2}(?:[:.]\d{2})?(?:\s*[ap]\.?m\.?|[ap])?)`;
+const RANGE_RE = new RegExp(String.raw`^(?:from\s+)?(${TIME_TOKEN})\s*(?:-|to\b|until\b|till\b|til\b)\s*(${TIME_TOKEN})(?=[\s,]|$)`, 'i');
+const LOOSE_RANGE_RE = new RegExp(String.raw`(?:^|\s)(${TIME_TOKEN})\s*(?:-|to\b|until\b|till\b|til\b)\s*(${TIME_TOKEN})(?=[\s,]|$)`, 'i');
+const SCHEDULE_WORDS =['schedule', 'schedules', 'sched', 'timetable'];
 const WELCOME_TTL_MS = 60_000;
 const BOOKMARKS_PER_HOUR = 20;
 const BOOKMARK_MEMORY = 20;
@@ -65,7 +75,7 @@ const states = new WeakMap();
 function stateOf(engine) {
   let s = states.get(engine);
   if (!s) {
-    s = { afkReplies: new Map(), helpShown: new Map(), hlIndex: null, hlSeen: new Map(), hlCool: new Map(), hlHourly: new Map(), hlAbsent: new Map(), hlRecent: [] };
+    s = { afkReplies: new Map(), afkWindows: new Map(), helpShown: new Map(), hlIndex: null, hlSeen: new Map(), hlCool: new Map(), hlHourly: new Map(), hlAbsent: new Map(), hlRecent: [] };
     states.set(engine, s);
   }
   return s;
@@ -74,6 +84,8 @@ function stateOf(engine) {
 const nowOf = (engine) => engine.scheduler?.now?.() ?? Date.now();
 const botId = (engine) => engine.bot.me?.id;
 const afkKey = (uid) => `afk-${uid}`;
+const planKey = (uid) => `afk-plan-${uid}`;
+const logKey = (uid) => `afk-log-${uid}`;
 const reminderKey = (uid, n) => `${uid}:${n}`;
 const plain = (text) => String(text ?? '').replace(/@/g, '@​').replace(/<#/g, '<​#');
 const oneLine = (text) => String(text ?? '').replace(/\s+/g, ' ').trim();
@@ -515,13 +527,472 @@ async function runAfk(ctx, raw) {
   const { engine } = ctx;
   const uid = ctx.userId;
   const text = oneLine(raw);
+  const first = (text.split(' ')[0] || '').toLowerCase();
+  if (SCHEDULE_WORDS.includes(first)) return runAfkSchedule(ctx, afterWords(text, 1));
+  const now = nowOf(engine);
   if (/^(off|back|clear|stop|done)$/i.test(text)) {
     const had = engine.store.delete(ID, afkKey(uid));
-    return had ? ctx.ok('Welcome back', "You're not AFK any more.") : ctx.info("You weren't AFK", 'Set it with `/afk lunch`.');
+    const win = endWindow(engine, uid, now);
+    const scheduled = win ? `Your scheduled AFK (**${plain(clip(oneLine(win.reason), 60))}**) is off until next time.` : '';
+    if (had) return ctx.ok('Welcome back', `You're not AFK any more.${win ? ` ${scheduled}` : ''}`);
+    if (win) {
+      const next = nextWindow(engine, uid, now, win.id);
+      const back = next ? ` It comes back ${whenAt(next.start, scheduleZone(engine, uid))}.` : '';
+      return ctx.ok('Welcome back', `${scheduled}${back}\n-# To stop it coming back, type \`/afk schedule pause\`.`);
+    }
+    return ctx.info("You weren't AFK", 'Set it with `/afk lunch`, or set times with `/afk schedule`.');
   }
   const reason = clip(text || 'AFK', AFK_REASON_MAX);
-  engine.store.set(ID, afkKey(uid), { reason, since: nowOf(engine), count: 0, mentions: [] });
-  return ctx.ok("You're AFK", `💤 ${plain(reason)}\nWhen someone mentions you I'll let them know. Your next message clears it and shows who mentioned you.\n-# Or type \`/afk off\`.`);
+  engine.store.set(ID, afkKey(uid), { reason, since: now, count: 0, mentions: [] });
+  const win = activeWindow(engine, uid, now);
+  const over = win ? `\n-# This takes over from your scheduled AFK (${plain(clip(oneLine(win.reason), 60))}) until you're back.` : '';
+  return ctx.ok("You're AFK", `💤 ${plain(reason)}\nWhen someone mentions you I'll let them know. Your next message clears it and shows who mentioned you.\n-# Or type \`/afk off\`.${over}`);
+}
+
+function validSchedule(s) {
+  return !!s && typeof s === 'object' && Number.isInteger(s.id) && s.id > 0
+    && SCHEDULE_CLOCK.test(String(s.from)) && SCHEDULE_CLOCK.test(String(s.to)) && s.from !== s.to
+    && Array.isArray(s.days) && s.days.length > 0 && s.days.every((d) => Number.isInteger(d) && d >= 0 && d <= 6)
+    && typeof s.reason === 'string';
+}
+
+function fillPlan(d) {
+  const p = d && typeof d === 'object' ? d : {};
+  return {
+    schedules: Array.isArray(p.schedules) ? p.schedules.filter(validSchedule).slice(0, AFK_SCHEDULE_MAX) : [],
+    next: Number.isInteger(p.next) && p.next > 0 ? p.next : 1,
+  };
+}
+
+const readPlan = (engine, uid) => fillPlan(engine.store.get(ID, planKey(uid), null));
+
+function forgetWindows(engine, uid) {
+  stateOf(engine).afkWindows.delete(uid);
+}
+
+function updatePlan(engine, uid, fn) {
+  let out;
+  const saved = engine.store.update(ID, planKey(uid), (d) => {
+    const p = fillPlan(d);
+    out = fn(p);
+    return p;
+  }, null);
+  if (!saved?.schedules?.length) engine.store.delete(ID, planKey(uid));
+  forgetWindows(engine, uid);
+  return out;
+}
+
+const scheduleZone = (engine, uid) => tzOf(engine.store.get(ID, uid, null));
+
+function clockOf(token) {
+  const t = String(token ?? '').toLowerCase().replace(/\s+/g, '');
+  if (t === 'noon' || t === 'midday') return { h: 12, mi: 0, loose: false, suffix: null };
+  if (t === 'midnight') return { h: 0, mi: 0, loose: false, suffix: null };
+  const m = /^(\d{1,2})(?:[:.](\d{2}))?(?:([ap])\.?m?\.?)?$/.exec(t);
+  if (!m) return null;
+  const h = Number(m[1]);
+  const mi = m[2] ? Number(m[2]) : 0;
+  if (mi > 59) return null;
+  const suffix = m[3] || null;
+  if (suffix) {
+    if (h < 1 || h > 12) return null;
+    return { h: (h % 12) + (suffix === 'p' ? 12 : 0), mi, loose: false, suffix };
+  }
+  if (h > 23) return null;
+  return { h, mi, loose: h >= 1 && h <= 12 && !m[1].startsWith('0') && !(h >= 10 && m[2]), suffix: null };
+}
+
+function rangeOf(aTok, bTok) {
+  const a = clockOf(aTok);
+  const b = clockOf(bTok);
+  if (!a || !b) throw timeError(`**${clip(plain(oneLine(!a ? aTok : bTok)), 20)}** isn't a time I know. Try 3:30pm, 15:30, 3pm, noon or midnight.`);
+  const as = (c, s) => ({ h: (c.h % 12) + (s === 'p' ? 12 : 0), mi: c.mi });
+  const mins = (c) => c.h * 60 + c.mi;
+  const flip = (s) => (s === 'p' ? 'a' : 'p');
+  let start = a;
+  let end = b;
+  if (a.loose && b.loose) {
+    const label = (c, s) => `${c.h}${c.mi ? `:${pad(c.mi)}` : ''}${s}m`;
+    const guess = mins(as(a, 'p')) < mins(as(b, 'p')) ? `${label(a, 'p')}-${label(b, 'p')}` : `${label(a, 'a')}-${label(b, 'p')}`;
+    throw timeError(`Is that morning or afternoon? Add am or pm, like \`${guess}\`, or use the 24-hour clock, like \`15:00-16:00\`.`);
+  }
+  const span = (x, y) => (mins(y) - mins(x) + 1440) % 1440 || 1440;
+  if (a.loose && b.suffix) {
+    const same = as(a, b.suffix);
+    start = mins(same) < mins(b) ? same : as(a, flip(b.suffix));
+  } else if (b.loose && a.suffix) {
+    const same = as(b, a.suffix);
+    end = mins(same) > mins(a) ? same : as(b, flip(a.suffix));
+  } else if (a.loose) {
+    start = [as(a, 'a'), as(a, 'p')].sort((x, y) => span(x, b) - span(y, b))[0];
+  } else if (b.loose) {
+    end = [as(b, 'a'), as(b, 'p')].sort((x, y) => span(a, x) - span(a, y))[0];
+  }
+  const from = hhmm(start);
+  const to = hhmm(end);
+  if (from === to) throw timeError('The start and end are the same time. Give it a window, like `3:30pm-4:30pm`.');
+  return { from, to };
+}
+
+function dayWord(word, afterEvery) {
+  const w = String(word ?? '').toLowerCase().replace(/[,.;:]+$/, '');
+  if (!w) return null;
+  if (w === 'daily' || w === 'everyday') return ALL_DAYS;
+  if (afterEvery && (w === 'day' || w === 'days')) return ALL_DAYS;
+  if (w === 'weekdays' || w === 'weekday') return WEEKDAYS;
+  if (w === 'weekends' || w === 'weekend') return WEEKENDS;
+  const span = /^([a-z]+)-([a-z]+)$/.exec(w);
+  if (span) {
+    const x = dayIndex(span[1]);
+    const y = dayIndex(span[2]);
+    if (x < 0 || y < 0) return null;
+    const out = [];
+    for (let d = x; out.length < 7; d = (d + 1) % 7) {
+      out.push(d);
+      if (d === y) break;
+    }
+    return out;
+  }
+  const parts = w.split(',').filter(Boolean);
+  if (!parts.length) return null;
+  const found = parts.map(dayIndex);
+  return found.some((d) => d < 0) ? null : found;
+}
+
+function takeDays(words) {
+  const days = new Set();
+  let i = 0;
+  let found = false;
+  const add = (list) => { list.forEach((d) => days.add(d)); found = true; };
+  while (i < words.length) {
+    const w = String(words[i]).toLowerCase().replace(/[,.;:]+$/, '');
+    if (w === 'every' || w === 'on' || (found && (w === 'and' || w === '&' || w === '+'))) {
+      const next = dayWord(words[i + 1], w === 'every');
+      if (!next) break;
+      add(next);
+      i += 2;
+      continue;
+    }
+    const got = dayWord(words[i], false);
+    if (!got) break;
+    add(got);
+    i++;
+  }
+  return { days: found ? [...days].sort((a, b) => a - b) : null, used: found ? i : 0 };
+}
+
+function dayTypo(word) {
+  const w = String(word ?? '').toLowerCase().replace(/[,.;:]+$/, '');
+  if (w.length < 4 || !/^[a-z]+$/.test(w) || dayWord(w, false)) return null;
+  return didYouMean(w, [...DAY_NAMES, 'weekdays', 'weekends', 'daily'], { limit: 1, max: 2 })[0] || null;
+}
+
+function scheduleExamples() {
+  return [
+    '`/afk schedule add 3:30pm-4:30pm weekdays At school`',
+    '`/afk schedule add 10pm-7am every day Sleeping`',
+    '`/afk schedule add 9am-5pm mon wed fri At work`',
+    '`/afk schedule` · `/afk schedule remove 2` · `/afk schedule pause` · `/afk schedule resume`',
+  ].join('\n');
+}
+
+function checkReason(words) {
+  const reason = words.join(' ').trim() || 'AFK';
+  if (reason.length > AFK_REASON_MAX) throw timeError(`Keep the message under ${AFK_REASON_MAX} characters.`);
+  return reason;
+}
+
+export function parseAfkSchedule(text) {
+  const clean = oneLine(text).replace(/[–—]/g, '-');
+  if (!clean) throw timeError('Add the start and end times, like `/afk schedule add 3:30pm-4:30pm weekdays At school`.');
+  const words = clean.split(' ');
+  const lead = takeDays(words);
+  const body = words.slice(lead.used).join(' ');
+  const m = RANGE_RE.exec(body);
+  if (!m) {
+    const later = LOOSE_RANGE_RE.exec(body);
+    if (later) throw timeError(`Put the times first, then the days, then your message, like \`${later[1]}-${later[2]} weekdays At school\`.`);
+    throw timeError("I didn't catch the start and end times. Write them like `3:30pm-4:30pm`, `15:30-16:30` or `10pm to 7am`.");
+  }
+  const { from, to } = rangeOf(m[1], m[2]);
+  let rest = body.slice(m[0].length).replace(/^[\s,]+/, '').split(' ').filter(Boolean);
+  let days = lead.days;
+  if (!days) {
+    const tail = takeDays(rest);
+    days = tail.days;
+    rest = rest.slice(tail.used);
+    const typo = days ? null : dayTypo(rest[0]);
+    if (typo) throw timeError(`Did you mean **${typo}**? If **${clip(plain(rest[0]), 20)}** is part of your message, add the days before it, like \`${from}-${to} every day ${clip(rest.join(' ').replace(/`/g, ''), 40)}\`.`);
+  }
+  return { from, to, days: days || ALL_DAYS, daysGiven: !!days, reason: checkReason(rest) };
+}
+
+function parseScheduleForm(values) {
+  const when = oneLine(values?.when).replace(/[–—]/g, '-');
+  const m = RANGE_RE.exec(when);
+  if (!m || when.slice(m[0].length).replace(/^[\s,]+/, '')) throw timeError("I didn't catch the start and end times. Write them like `3:30pm-4:30pm`, `15:30-16:30` or `10pm to 7am`.");
+  const { from, to } = rangeOf(m[1], m[2]);
+  const dayWords = oneLine(values?.days).replace(/[–—]/g, '-').split(' ').filter(Boolean);
+  let days = null;
+  if (dayWords.length) {
+    const got = takeDays(dayWords);
+    if (!got.days || got.used < dayWords.length) {
+      const typo = dayTypo(dayWords[got.used]);
+      throw timeError(`I didn't get the days.${typo ? ` Did you mean **${typo}**?` : ''} Use every day, weekdays, weekends, or day names like mon wed fri.`);
+    }
+    days = got.days;
+  }
+  return { from, to, days: days || ALL_DAYS, daysGiven: !!days, reason: checkReason(oneLine(values?.text).split(' ').filter(Boolean)) };
+}
+
+function daysLabel(days) {
+  const k = days.join(',');
+  if (k === ALL_DAYS.join(',')) return 'every day';
+  if (k === WEEKDAYS.join(',')) return 'weekdays';
+  if (k === WEEKENDS.join(',')) return 'weekends';
+  return [...days].sort((a, b) => ((a + 6) % 7) - ((b + 6) % 7)).map((d) => DAY_SHORT[d]).join(', ');
+}
+
+const isOvernight = (s) => s.to <= s.from;
+const scheduleLabel = (s) => `${s.from} to ${s.to}${isOvernight(s) ? ' (overnight)' : ''}, ${daysLabel(s.days)}`;
+
+export function afkWindow(schedule, tz, now) {
+  const [fh, fm] = schedule.from.split(':').map(Number);
+  const [th, tm] = schedule.to.split(':').map(Number);
+  const overnight = isOvernight(schedule);
+  const base = partsAt(now, tz);
+  let active = null;
+  let next = null;
+  for (let offset = -1; offset <= 8 && !next; offset++) {
+    const day = new Date(Date.UTC(base.y, base.mo - 1, base.d + offset));
+    if (!schedule.days.includes(day.getUTCDay())) continue;
+    const y = day.getUTCFullYear();
+    const mo = day.getUTCMonth() + 1;
+    const d = day.getUTCDate();
+    const start = zonedTime(y, mo, d, fh, fm, tz);
+    const endDay = new Date(Date.UTC(y, mo - 1, d + (overnight ? 1 : 0)));
+    const end = zonedTime(endDay.getUTCFullYear(), endDay.getUTCMonth() + 1, endDay.getUTCDate(), th, tm, tz);
+    if (end <= start) continue;
+    const skipped = (ms, h, mi) => { const p = partsAt(ms, tz); return p.h !== h || p.mi !== mi; };
+    if (skipped(start, fh, fm) && skipped(end, th, tm)) continue;
+    if (start <= now && now < end) active = { start, end };
+    else if (start > now) next = { start, end };
+  }
+  return { active, next };
+}
+
+function scheduleWindows(engine, uid, now) {
+  const st = stateOf(engine);
+  const hit = st.afkWindows.get(uid);
+  if (hit && now >= hit.from && now < hit.until) return hit.wins;
+  const plan = readPlan(engine, uid);
+  const tz = scheduleZone(engine, uid);
+  const wins = [];
+  let until = now + DAY;
+  for (const s of plan.schedules) {
+    if (s.off) continue;
+    const w = afkWindow(s, tz, now);
+    for (const [win, active] of [[w.active, true], [w.next, false]]) {
+      if (!win) continue;
+      wins.push({ id: s.id, reason: s.reason, start: win.start, end: win.end, active });
+      until = Math.min(until, active ? win.end : win.start);
+    }
+  }
+  stamp(st.afkWindows, uid, { from: now, until, wins });
+  return wins;
+}
+
+function activeWindow(engine, uid, now) {
+  if (!engine.store.has(ID, planKey(uid))) return null;
+  const live = scheduleWindows(engine, uid, now).filter((w) => w.start <= now && now < w.end);
+  if (!live.length) return null;
+  const backAt = engine.store.has(ID, logKey(uid)) ? Number(engine.store.get(ID, logKey(uid), null)?.backAt) || 0 : 0;
+  return live.find((w) => !(backAt >= w.start && backAt < w.end)) || null;
+}
+
+function nextWindow(engine, uid, now, id = null) {
+  if (!engine.store.has(ID, planKey(uid))) return null;
+  return scheduleWindows(engine, uid, now)
+    .filter((w) => w.start > now && (id === null || w.id === id))
+    .sort((a, b) => a.start - b.start)[0] || null;
+}
+
+function endWindow(engine, uid, now) {
+  const win = activeWindow(engine, uid, now);
+  if (win) engine.store.set(ID, logKey(uid), { backAt: now, count: 0, mentions: [] });
+  return win;
+}
+
+function afkNow(engine, uid, now) {
+  const manual = engine.store.get(ID, afkKey(uid), null);
+  if (manual) return { kind: 'manual', ...manual };
+  const win = activeWindow(engine, uid, now);
+  if (!win) return null;
+  const log = engine.store.get(ID, logKey(uid), null);
+  return { kind: 'scheduled', reason: win.reason, since: win.start, until: win.end, scheduleId: win.id, count: Number(log?.count) || 0, mentions: Array.isArray(log?.mentions) ? log.mentions : [] };
+}
+
+function scheduleTips(engine, uid) {
+  const tz = scheduleZone(engine, uid);
+  const set = !!readUser(engine, uid).tz;
+  return set
+    ? `Times are in ${tz}.`
+    : "Times are in UTC because you haven't set a time zone. Set yours with `/pocket tz Europe/London` and your schedules follow it.";
+}
+
+function saveSchedule(ctx, parsed) {
+  const { engine } = ctx;
+  const uid = ctx.userId;
+  const out = updatePlan(engine, uid, (p) => {
+    if (p.schedules.length >= AFK_SCHEDULE_MAX) return { full: true };
+    const same = p.schedules.findIndex((s) => s.from === parsed.from && s.to === parsed.to && s.days.join(',') === parsed.days.join(','));
+    if (same >= 0) return { dupe: same + 1 };
+    const id = Math.max(p.next, ...p.schedules.map((s) => s.id + 1));
+    p.next = id + 1;
+    p.schedules.push({ id, from: parsed.from, to: parsed.to, days: parsed.days, reason: parsed.reason, off: false });
+    return { id, count: p.schedules.length };
+  });
+  if (out.full) return ctx.warn(`You have ${AFK_SCHEDULE_MAX} AFK schedules`, "That's the most you can have. Remove one first with `/afk schedule remove 2` (the numbers are in `/afk schedule`).");
+  if (out.dupe) return ctx.info('Already saved', `Schedule ${out.dupe} already covers those times and days. See \`/afk schedule\`.`);
+  const now = nowOf(engine);
+  const tz = scheduleZone(engine, uid);
+  const s = { ...parsed, id: out.id };
+  const win = activeWindow(engine, uid, now);
+  const manual = engine.store.has(ID, afkKey(uid));
+  const nowLine = win?.id === out.id
+    ? (manual ? "It's running now, but your `/afk` message comes first until you're back." : `You're AFK on this schedule right now, until ${clockAt(win.end, tz)}.`)
+    : (() => { const next = nextWindow(engine, uid, now, out.id); return next ? `Next: ${whenAt(next.start, tz)}` : ''; })();
+  const tips = [scheduleTips(engine, uid)];
+  if (!parsed.daysGiven) tips.push('No days given, so it runs every day.');
+  tips.push('Sending a message during the window turns it off until next time.');
+  return ctx.ok(`AFK schedule ${out.count} saved`, `💤 **${plain(s.reason)}**\n🕒 ${scheduleLabel(s)}\n${nowLine}\n-# ${tips.join(' ')}\n-# \`/afk schedule\` to see them all.`);
+}
+
+async function addScheduleReply(ctx, text) {
+  let parsed;
+  try {
+    parsed = parseAfkSchedule(text);
+  } catch (e) {
+    if (!e.pocketTime) throw e;
+    return ctx.warn("I didn't get that schedule", `${e.message}\n\n${scheduleExamples()}`);
+  }
+  return saveSchedule(ctx, parsed);
+}
+
+function removeSchedules(engine, uid, match) {
+  return updatePlan(engine, uid, (p) => {
+    const gone = p.schedules.filter(match);
+    p.schedules = p.schedules.filter((s) => !match(s));
+    return gone;
+  });
+}
+
+function restoreSchedules(engine, uid, list) {
+  return updatePlan(engine, uid, (p) => {
+    let n = 0;
+    for (const s of list) {
+      if (p.schedules.length >= AFK_SCHEDULE_MAX) break;
+      if (p.schedules.some((x) => x.from === s.from && x.to === s.to && x.days.join(',') === s.days.join(','))) continue;
+      const id = p.schedules.some((x) => x.id === s.id) ? Math.max(p.next, ...p.schedules.map((x) => x.id + 1)) : s.id;
+      p.next = Math.max(p.next, id + 1);
+      p.schedules.push({ ...s, id });
+      n++;
+    }
+    p.schedules.sort((a, b) => a.id - b.id);
+    return n;
+  });
+}
+
+function pauseSchedules(engine, uid, off, pos = null) {
+  return updatePlan(engine, uid, (p) => {
+    if (!p.schedules.length) return { none: true };
+    if (pos !== null) {
+      const s = p.schedules[pos - 1];
+      if (!s) return { missing: true, count: p.schedules.length };
+      s.off = off;
+      return { one: s };
+    }
+    for (const s of p.schedules) s.off = off;
+    return { all: p.schedules.length };
+  });
+}
+
+function scheduleHelp(engine, uid) {
+  return {
+    embeds: [card({
+      title: '🗓️ AFK schedules',
+      body: [
+        `Set times when I should treat you as AFK, like school or sleep. Up to ${AFK_SCHEDULE_MAX}. During a window, people who mention you get the same note as \`/afk\`.`,
+        scheduleExamples(),
+        'Overnight windows like `10pm-7am` work. They count on the day they start, so `10pm-7am weekdays` runs Monday night through Friday night. Days can be every day, weekdays, weekends, or names like `mon wed fri` or `sun-thu`.',
+        "Sending a message during a window turns it off for the rest of that window, like saying you're back. It comes back next time. `/afk off` does the same. `/afk lunch` during a window takes over until you're back.",
+        "Schedules go by the clock, not by whether you're online. Yapin' doesn't tell bots when people are online or offline.",
+        `-# ${scheduleTips(engine, uid)}`,
+      ].join('\n\n'),
+      color: 'pocket',
+    })],
+  };
+}
+
+async function runAfkSchedule(ctx, raw) {
+  const { engine } = ctx;
+  const uid = ctx.userId;
+  const text = oneLine(raw);
+  const words = text.split(' ').filter(Boolean);
+  const sub = (words[0] || '').toLowerCase();
+  const rest = afterWords(text, 1);
+  if (!sub || ['list', 'show', 'all', 'panel', 'view'].includes(sub)) return showPanel(ctx, 'afk');
+  if (sub === 'help' || sub === '?') return answer(ctx, scheduleHelp(engine, uid));
+  if (['add', 'new', 'set', 'create', '+'].includes(sub)) return addScheduleReply(ctx, rest);
+  if (DEL_WORDS.includes(sub) || sub === '-' || sub === 'clear') {
+    const token = (sub === 'clear' ? 'all' : String(words[1] || '')).toLowerCase().replace(/^#/, '');
+    if (!token) return ctx.warn('Which one?', 'Add the number from `/afk schedule`, like `/afk schedule remove 2`, or `/afk schedule remove all`.');
+    const plan = readPlan(engine, uid);
+    let picked;
+    if (token === 'all' || token === 'everything') picked = plan.schedules;
+    else {
+      const pos = numberArg(token);
+      if (!pos) return ctx.warn('Which one?', 'Use the number from `/afk schedule`, like `/afk schedule remove 2`.');
+      picked = plan.schedules[pos - 1] ? [plan.schedules[pos - 1]] : [];
+      if (!picked.length && !plan.schedules.length) return ctx.info('Nothing to remove', "You don't have any AFK schedules.");
+      if (!picked.length) return ctx.warn(`No schedule ${pos}`, `You have ${plural(plan.schedules.length, 'AFK schedule')}. See them with \`/afk schedule\`.`);
+    }
+    if (!picked.length) return ctx.info('Nothing to remove', "You don't have any AFK schedules.");
+    const ids = new Set(picked.map((s) => s.id));
+    const gone = removeSchedules(engine, uid, (s) => ids.has(s.id));
+    const undo = undoButton(engine, ctx, gone.length === 1 ? 'AFK schedule' : 'AFK schedules', async () => restoreSchedules(engine, uid, gone) > 0);
+    const what = gone.length === 1 ? `${scheduleLabel(gone[0])} · ${plain(clip(oneLine(gone[0].reason), 60))}` : `All ${gone.length} AFK schedules are gone.`;
+    return ctx.ok(gone.length === 1 ? 'AFK schedule removed' : 'AFK schedules removed', what, { components: [row(undo)] });
+  }
+  const pauseWord = ['pause', 'off', 'stop', 'disable', 'snooze'].includes(sub);
+  const resumeWord = ['resume', 'on', 'start', 'enable', 'unpause'].includes(sub);
+  if (pauseWord || resumeWord) {
+    const token = words[1] && !/^(all|everything)$/i.test(words[1]) ? words[1] : null;
+    const pos = token ? numberArg(token) : null;
+    if (token && !pos) return ctx.warn('Which one?', `Use the number from \`/afk schedule\`, like \`/afk schedule ${sub} 2\`, or leave it off for all of them.`);
+    const out = pauseSchedules(engine, uid, pauseWord, pos);
+    if (out.none) return ctx.info('No AFK schedules yet', `Add one first:\n${scheduleExamples()}`);
+    if (out.missing) return ctx.warn(`No schedule ${pos}`, `You have ${plural(out.count, 'AFK schedule')}. See them with \`/afk schedule\`.`);
+    if (pauseWord) {
+      const which = out.one ? `Schedule ${pos} (${plain(clip(oneLine(out.one.reason), 60))}) is paused.` : 'All your AFK schedules are paused.';
+      return ctx.ok('Paused', `${which} I won't use ${out.one ? 'it' : 'them'} to mark you AFK until you type \`/afk schedule resume${out.one ? ` ${pos}` : ''}\`.\n-# \`/afk lunch\` still works any time.`);
+    }
+    const next = nextWindow(engine, uid, nowOf(engine));
+    const which = out.one ? `Schedule ${pos} (${plain(clip(oneLine(out.one.reason), 60))}) is on again.` : 'Your AFK schedules are on again.';
+    const live = activeWindow(engine, uid, nowOf(engine));
+    const when = live ? `You're AFK on a schedule right now, until ${clockAt(live.end, scheduleZone(engine, uid))}.` : next ? `Next: ${whenAt(next.start, scheduleZone(engine, uid))}` : '';
+    return ctx.ok('Resumed', `${which}${when ? `\n${when}` : ''}`);
+  }
+  try {
+    return saveSchedule(ctx, parseAfkSchedule(text));
+  } catch (e) {
+    if (!e.pocketTime) throw e;
+    const verbs = LOOSE_RANGE_RE.test(text) ? ['add'] : ['add', 'remove', 'list', 'pause', 'resume', 'help'];
+    const guess = /^[a-z]+$/.test(sub) ? didYouMean(sub, verbs, { max: words.length === 1 ? 3 : 2 }) : [];
+    if (guess.length && words.length === 1) return ctx.warn("I didn't get that", `Did you mean ${guess.map((g) => `**${g}**`).join(', ')}?\n\n${scheduleExamples()}`);
+    const also = guess.length ? `\nOr did you mean \`/afk schedule ${guess[0]} ${clip(afterWords(text, 1).replace(/`/g, ''), 30)}\`?` : '';
+    return ctx.warn("I didn't get that schedule", `${e.message}${also}\n\n${scheduleExamples()}`);
+  }
 }
 
 async function memberName(engine, sid, uid) {
@@ -543,7 +1014,8 @@ async function onMessage(ctx, msg) {
   if (!uid || uid === botId(engine)) return;
   const now = nowOf(engine);
 
-  if (engine.store.has(ID, afkKey(uid)) && msg.command !== 'afk' && !(msg.command === 'yap' && /^\s*afk\b/i.test(msg.args || ''))) {
+  const tracked = engine.store.has(ID, afkKey(uid)) || engine.store.has(ID, planKey(uid)) || engine.store.has(ID, logKey(uid));
+  if (tracked && msg.command !== 'afk' && !(msg.command === 'yap' && /^\s*afk\b/i.test(msg.args || ''))) {
     await welcomeBack(engine, msg, uid, now);
   }
 
@@ -556,26 +1028,39 @@ async function onMessage(ctx, msg) {
 }
 
 async function afkMentions(engine, msg, uid, now) {
-  const mentioned = [...new Set(mentionedUserIds(msg.content))].filter((id) => id !== uid && id !== botId(engine) && engine.store.has(ID, afkKey(id)));
+  const mentioned = [...new Set(mentionedUserIds(msg.content))].filter((id) => id !== uid && id !== botId(engine) && (engine.store.has(ID, afkKey(id)) || engine.store.has(ID, planKey(id))));
   if (!mentioned.length) return;
   const st = stateOf(engine);
   const by = clip(authorName(msg), 40);
   const lines = [];
+  const note = (a) => {
+    if (!a) return a;
+    a.count = (Number(a.count) || 0) + 1;
+    a.mentions = [...(Array.isArray(a.mentions) ? a.mentions : []), { serverId: msg.server_id, channelId: msg.channel_id, by, at: now }].slice(-AFK_LINKS);
+    return a;
+  };
   for (const id of mentioned) {
-    const afk = engine.store.update(ID, afkKey(id), (a) => {
-      if (!a) return a;
-      a.count = (a.count || 0) + 1;
-      a.mentions = [...(a.mentions || []), { serverId: msg.server_id, channelId: msg.channel_id, by, at: now }].slice(-AFK_LINKS);
-      return a;
-    }, null);
-    if (!afk) continue;
+    let reason;
+    let when;
+    if (engine.store.has(ID, afkKey(id))) {
+      const afk = engine.store.update(ID, afkKey(id), note, null);
+      if (!afk) continue;
+      reason = afk.reason;
+      when = `since ${ago(now - afk.since)}`;
+    } else {
+      const win = activeWindow(engine, id, now);
+      if (!win) continue;
+      engine.store.update(ID, logKey(id), (l) => note(l && typeof l === 'object' ? l : { count: 0, mentions: [] }), null);
+      reason = win.reason;
+      when = `scheduled, back in about ${formatDuration(Math.max(1, Math.ceil((win.end - now) / 60_000)) * 60_000)}`;
+    }
     const k = `${id}:${msg.server_id}`;
     const last = st.afkReplies.get(k);
     if (last !== undefined && now - last < AFK_REPLY_GAP_MS) continue;
     if (st.afkReplies.size > THROTTLE_LIMIT) for (const [key, t] of st.afkReplies) if (now - t >= AFK_REPLY_GAP_MS) st.afkReplies.delete(key);
     st.afkReplies.set(k, now);
     const name = await memberName(engine, msg.server_id, id);
-    lines.push(`💤 **${plain(name)}** is AFK: ${plain(afk.reason)} (since ${ago(now - afk.since)})`);
+    lines.push(`💤 **${plain(name)}** is AFK: ${plain(reason)} (${when})`);
   }
   if (!lines.length) return;
   try {
@@ -587,20 +1072,36 @@ async function afkMentions(engine, msg, uid, now) {
 }
 
 async function welcomeBack(engine, msg, uid, now) {
-  let afk = engine.store.get(ID, afkKey(uid), null);
-  if (!engine.store.delete(ID, afkKey(uid)) || !afk) return;
-  afk = { count: 0, mentions: [], ...afk };
-  const away = formatDuration(Math.max(0, now - (afk.since || now)));
-  const here = afk.mentions.filter((m) => m.serverId === msg.server_id);
-  const elsewhere = afk.mentions.length - here.length;
-  const head = afk.count
-    ? `👋 Welcome back, <@${uid}>! You were mentioned ${plural(afk.count, 'time')} while you were away (${away}).`
-    : `👋 Welcome back, <@${uid}>! Nobody mentioned you while you were away (${away}).`;
+  let manual = engine.store.get(ID, afkKey(uid), null);
+  if (manual && !engine.store.delete(ID, afkKey(uid))) manual = null;
+  const win = activeWindow(engine, uid, now);
+  const log = engine.store.has(ID, logKey(uid)) ? engine.store.get(ID, logKey(uid), null) : null;
+  const pending = Number(log?.count) > 0 ? log : null;
+  if (!manual && !win && !pending) {
+    if (log && !engine.store.has(ID, planKey(uid))) engine.store.delete(ID, logKey(uid));
+    return;
+  }
+  if (win || (pending && engine.store.has(ID, planKey(uid)))) engine.store.set(ID, logKey(uid), { backAt: now, count: 0, mentions: [] });
+  else if (pending) engine.store.delete(ID, logKey(uid));
+  const count = (Number(manual?.count) || 0) + (Number(pending?.count) || 0);
+  if (!manual && !count) return;
+  const mentions = [...(Array.isArray(manual?.mentions) ? manual.mentions : []), ...(Array.isArray(pending?.mentions) ? pending.mentions : [])]
+    .sort((a, b) => a.at - b.at)
+    .slice(-AFK_LINKS);
+  const sinceMs = manual ? manual.since : win ? win.start : null;
+  const away = sinceMs ? ` (${formatDuration(Math.max(0, now - (sinceMs || now)))})` : '';
+  const here = mentions.filter((m) => m.serverId === msg.server_id);
+  const elsewhere = mentions.length - here.length;
+  let head;
+  if (!count) head = `👋 Welcome back, <@${uid}>! Nobody mentioned you while you were away${away}.`;
+  else if (manual || win) head = `👋 Welcome back, <@${uid}>! You were mentioned ${plural(count, 'time')} while you were away${away}.`;
+  else head = `👋 Welcome back, <@${uid}>! You were mentioned ${plural(count, 'time')} during your scheduled AFK.`;
   const links = here.map((m) => `• <#${m.channelId}> by **${plain(m.by)}**, ${ago(now - m.at)}`);
   const more = elsewhere > 0 ? [`-# + ${elsewhere} in other servers.`] : [];
-  const older = afk.count > afk.mentions.length ? [`-# I keep the last ${AFK_LINKS}.`] : [];
+  const older = count > mentions.length ? [`-# I keep the last ${AFK_LINKS}.`] : [];
+  const schedule = win ? [`-# Your scheduled AFK (${plain(clip(oneLine(win.reason), 60))}) is off until next time.`] : [];
   try {
-    const sent = await engine.budget.send({ serverId: msg.server_id, channelId: msg.channel_id, content: clip([head, ...links, ...more, ...older].join('\n'), 1900), priority: 'normal', opts: { replyTo: msg.id } });
+    const sent = await engine.budget.send({ serverId: msg.server_id, channelId: msg.channel_id, content: clip([head, ...links, ...more, ...older, ...schedule].join('\n'), 1900), priority: 'normal', opts: { replyTo: msg.id } });
     deleteLater(engine, msg.channel_id, sent, WELCOME_TTL_MS);
   } catch (e) {
     engine.log.debug('could not post the welcome back note', e?.message);
@@ -1118,14 +1619,15 @@ function homeView(engine, uid, { inServer = false, notice = '' } = {}) {
   const now = nowOf(engine);
   const jobs = listReminders(engine, uid);
   const repeating = jobs.filter((j) => j.repeat).length;
-  const afk = engine.store.get(ID, afkKey(uid), null);
+  const afk = afkNow(engine, uid, now);
+  const plan = readPlan(engine, uid);
   const open = user.todos.filter((t) => !t.done);
   const done = user.todos.length - open.length;
   const preview = (list, fmt) => (inServer || !list.length ? '' : `\n${list.slice(0, 3).map(fmt).join('\n')}${list.length > 3 ? '\n…' : ''}`);
   const fields = [
     { name: '🕒 Time zone', value: `${tz} · ${clockAt(now, tz)} now${user.tz ? '' : '\n-# `/pocket tz Europe/London`'}`, inline: true },
     { name: '⏰ Reminders', value: jobs.length ? `${jobs.length} waiting${repeating ? ` (${repeating} repeating)` : ''}\nNext: ${whenAt(jobs[0].at, jobs[0].repeat?.tz || tz)}` : 'None yet\n-# `/remind in 2h stretch`', inline: true },
-    { name: '💤 AFK', value: afk ? `On: ${plain(clip(afk.reason, 60))}\n-# since ${ago(now - afk.since)}` : 'Off', inline: true },
+    { name: '💤 AFK', value: afkField(engine, uid, afk, plan, tz, now), inline: true },
     { name: '📝 Notes', value: `${user.notes.length} of ${MAX_NOTES}${preview(user.notes, (n) => `• ${clip(oneLine(plain(n.text)), 40)}`)}`, inline: true },
     { name: '☑️ To-dos', value: `${open.length} open · ${done} done${preview(open, (t) => `⬜ ${clip(oneLine(plain(t.text)), 40)}`)}`, inline: true },
     { name: '💬 Bookmarks', value: `${user.bookmarks.total || 0} sent to your DMs\n-# React 💬 to any message`, inline: true },
@@ -1138,12 +1640,55 @@ function homeView(engine, uid, { inServer = false, notice = '' } = {}) {
     button('Reminders', cid('v', uid, 'rems', 1), 'secondary', '⏰'),
     button('Highlights', cid('v', uid, 'hl', 1), 'secondary', '🔔'),
     button('Time zone', cid('tz', uid), 'secondary', '🕒'),
+    button('AFK schedule', cid('v', uid, 'afk', 1), 'secondary', '🗓️'),
   ];
   if (afk) btns.push(button("I'm back", cid('back', uid), 'success', '👋'));
   return {
     content: '',
     embeds: [card({ title: `${ICONS.pocket} YapOS Pocket`, body: [notice, intro].filter(Boolean).join('\n\n'), fields, color: 'pocket' })],
     components: splitRows(btns),
+  };
+}
+
+const shortAt = (ms, tz) => formatterFor(tz, 'full').format(new Date(ms));
+
+function afkField(engine, uid, afk, plan, tz, now) {
+  if (afk?.kind === 'manual') return `On: ${plain(clip(oneLine(afk.reason), 60))}\n-# since ${ago(now - afk.since)}`;
+  if (afk) return `On (scheduled): ${plain(clip(oneLine(afk.reason), 60))}\n-# until ${clockAt(afk.until, tz)}`;
+  if (!plan.schedules.length) return 'Off';
+  const next = nextWindow(engine, uid, now);
+  const extra = next ? `next ${shortAt(next.start, tz)}` : plan.schedules.every((s) => s.off) ? 'paused' : '';
+  return `Off\n-# ${plural(plan.schedules.length, 'schedule')}${extra ? ` · ${extra}` : ''}`;
+}
+
+function afkScheduleView(engine, uid, { notice = '', extra = [] } = {}) {
+  const now = nowOf(engine);
+  const user = readUser(engine, uid);
+  const tz = tzOf(user);
+  const list = readPlan(engine, uid).schedules;
+  const afk = afkNow(engine, uid, now);
+  const onNow = afk?.kind === 'scheduled' ? afk.scheduleId : null;
+  const lines = list.map((s, i) => `**${i + 1}.** ${scheduleLabel(s)} · ${plain(clip(oneLine(s.reason), 60))}${s.off ? ' · ⏸️ paused' : s.id === onNow ? ' · 💤 on now' : ''}`);
+  let status = '';
+  if (afk?.kind === 'manual') status = `💤 You're AFK now with \`/afk\`: ${plain(clip(oneLine(afk.reason), 60))}`;
+  else if (afk) status = `💤 You're AFK now until ${clockAt(afk.until, tz)}: ${plain(clip(oneLine(afk.reason), 60))}`;
+  else if (list.length && list.every((s) => s.off)) status = '⏸️ All your schedules are paused.';
+  else if (list.length) {
+    const next = nextWindow(engine, uid, now);
+    status = next ? `Not AFK now. Next: ${whenAt(next.start, tz)} · ${plain(clip(oneLine(next.reason), 60))}` : 'Not AFK now.';
+  }
+  const body = list.length ? lines.join('\n') : `No schedules yet. Press **Add** or type:\n${scheduleExamples()}`;
+  const zone = user.tz ? `Times are in ${tz}.` : 'Times are in UTC until you set a time zone with `/pocket tz Europe/London`.';
+  const hint = `-# ${zone} Schedules go by the clock, not by whether you're online, because Yapin' doesn't tell bots who's online. Sending a message during a window turns it off until next time. 🗑️ buttons remove one.`;
+  const del = list.map((s, i) => button(`${i + 1}`, cid('sr', uid, s.id), 'secondary', '🗑️'));
+  const tools = [];
+  if (list.length < AFK_SCHEDULE_MAX) tools.push(button('Add', cid('sa', uid), 'success', '➕'));
+  if (list.length) tools.push(list.some((s) => !s.off) ? button('Pause all', cid('sp', uid, 'off'), 'secondary', '⏸️') : button('Resume all', cid('sp', uid, 'on'), 'primary', '▶️'));
+  if (afk) tools.push(button("I'm back", cid('back', uid, 'afk'), 'success', '👋'));
+  return {
+    content: '',
+    embeds: [card({ title: `🗓️ AFK schedules (${list.length}/${AFK_SCHEDULE_MAX})`, body: [notice, status, body, hint].filter(Boolean).join('\n\n'), color: 'pocket' })],
+    components: [...splitRows(del), navRow(uid, 'afk', 1, 1, [...tools, ...extra])],
   };
 }
 
@@ -1216,6 +1761,7 @@ function viewFor(engine, uid, view, page, opts = {}) {
   if (view === 'todos') return todosView(engine, uid, page, opts);
   if (view === 'rems') return remindersView(engine, uid, page, opts);
   if (view === 'hl') return highlightsView(engine, uid, opts);
+  if (view === 'afk') return afkScheduleView(engine, uid, opts);
   return homeView(engine, uid, opts);
 }
 
@@ -1312,6 +1858,7 @@ async function setZone(ctx, raw) {
     return ctx.warn("I don't know that time zone", `Use a name like \`Europe/London\`, \`America/New_York\` or a city like \`tokyo\`.${guesses.length ? `\nDid you mean ${guesses.map((g) => `**${g}**`).join(', ')}?` : ''}`);
   }
   updateUser(engine, uid, (u) => { u.tz = zone; });
+  forgetWindows(engine, uid);
   let moved = 0;
   for (const j of listReminders(engine, uid)) {
     if (!j.repeat || j.repeat.everyMs || j.repeat.tz === zone) continue;
@@ -1323,7 +1870,10 @@ async function setZone(ctx, raw) {
       engine.log.debug('could not move a repeating reminder to the new zone', e?.message);
     }
   }
-  const extra = moved ? `\nYour ${plural(moved, 'repeating reminder')} now follow${moved === 1 ? 's' : ''} it too.` : '';
+  const followers = [];
+  if (moved) followers.push(`Your ${plural(moved, 'repeating reminder')} now follow${moved === 1 ? 's' : ''} it too.`);
+  if (engine.store.has(ID, planKey(uid))) followers.push('Your AFK schedules use it too.');
+  const extra = followers.length ? `\n${followers.join(' ')}` : '';
   return ctx.ok('Time zone saved', `${zone}. It's ${clockAt(nowOf(engine), zone)} there now.${extra}`);
 }
 
@@ -1407,6 +1957,7 @@ function helpCard(engine) {
     '☑️ `todo finish essay` · `todos` · `todo done 1`',
     '🕒 `tz Europe/London`',
     '💤 `afk lunch` · `afk off`',
+    '🗓️ `afk schedule add 3:30pm-4:30pm weekdays At school` · `afk schedule`',
     '🔔 `highlight add pizza` · `highlights` · `highlight pause`',
     '📱 `pocket` opens your panel',
   ];
@@ -1465,7 +2016,7 @@ export const { setup, teardown, check } = defineApp({
 
   commands: {
     remind: { description: 'Reminders by DM: /remind in 2h stretch, /remind tomorrow 9:00 call mom, /remind list', run: (ctx) => runRemind(ctx, ctx.args) },
-    afk: { description: "Go AFK: /afk lunch. I'll tell people who mention you. /afk off to come back", run: (ctx) => runAfk(ctx, ctx.args) },
+    afk: { description: 'Go AFK: /afk lunch, /afk off to come back, /afk schedule for set times like school hours', run: (ctx) => runAfk(ctx, ctx.args) },
     pocket: { description: 'Your personal panel: /pocket note buy milk, /pocket todo finish essay, /pocket tz Europe/London', run: (ctx) => runPocket(ctx, ctx.args) },
     highlight: { description: 'DM me when someone says your words: /highlight add pizza, /highlight list', run: (ctx) => runHighlight(ctx, ctx.args) },
   },
@@ -1506,7 +2057,44 @@ export const { setup, teardown, check } = defineApp({
     }),
     back: own(async (ctx) => {
       const had = ctx.engine.store.delete(ID, afkKey(ctx.userId));
-      return updateView(ctx, 'home', 1, { notice: had ? "👋 Welcome back! You're not AFK any more." : '' });
+      const win = endWindow(ctx.engine, ctx.userId, nowOf(ctx.engine));
+      const notice = had || win ? `👋 Welcome back! You're not AFK any more.${win ? ' Your AFK schedule comes back next time.' : ''}` : '';
+      return updateView(ctx, ctx.argv[1] === 'afk' ? 'afk' : 'home', 1, { notice });
+    }),
+    sa: own((ctx) => ctx.form({
+      title: 'New AFK schedule',
+      action: 'ssave',
+      fields: [
+        { id: 'when', label: 'From and to', style: 'short', placeholder: '3:30pm-4:30pm or 22:00-07:00', max: 40 },
+        { id: 'days', label: 'Days (empty for every day)', style: 'short', placeholder: 'weekdays, weekends or mon wed fri', required: false, max: 60 },
+        { id: 'text', label: 'Message', style: 'short', placeholder: 'At school', required: false, max: AFK_REASON_MAX },
+      ],
+    })),
+    ssave: {
+      run: async (ctx) => {
+        let parsed;
+        try {
+          parsed = parseScheduleForm(ctx.values);
+        } catch (e) {
+          if (!e.pocketTime) throw e;
+          return ctx.warn("I didn't get that schedule", `${e.message}\n\n${scheduleExamples()}`);
+        }
+        return saveSchedule(ctx, parsed);
+      },
+    },
+    sr: own(async (ctx) => {
+      const uid = ctx.userId;
+      const id = Number(ctx.argv[1]);
+      const gone = removeSchedules(ctx.engine, uid, (s) => s.id === id);
+      if (!gone.length) return updateView(ctx, 'afk', 1, { notice: 'That schedule is gone already.' });
+      const undo = undoButton(ctx.engine, ctx, 'AFK schedule', async () => restoreSchedules(ctx.engine, uid, gone) > 0);
+      return updateView(ctx, 'afk', 1, { notice: `🗑️ Removed: ${scheduleLabel(gone[0])} · ${plain(clip(oneLine(gone[0].reason), 60))}`, extra: [undo] });
+    }),
+    sp: own(async (ctx) => {
+      const off = ctx.argv[1] === 'off';
+      const out = pauseSchedules(ctx.engine, ctx.userId, off);
+      const notice = out.none ? 'You have no AFK schedules yet.' : off ? '⏸️ AFK schedules paused.' : '▶️ AFK schedules are on again.';
+      return updateView(ctx, 'afk', 1, { notice });
     }),
     tz: own((ctx) => ctx.form({
       title: 'Your time zone',
@@ -1590,13 +2178,15 @@ export const { setup, teardown, check } = defineApp({
   services: (engine) => ({
     dmHelp: (uid) => dmHelp(engine, uid),
     helpCard: () => helpCard(engine),
-    afkOf: (uid) => engine.store.get(ID, afkKey(uid), null),
+    afkOf: (uid) => afkNow(engine, uid, nowOf(engine)),
+    afkSchedules: (uid) => readPlan(engine, uid).schedules,
     timeZone: (uid) => tzOf(readUser(engine, uid)),
   }),
 
   help: [
     'Reminders come by DM. If your DMs are closed, I mention you in the channel where you set it. Up to 10 repeating ones each.',
     'Times use your time zone: `/pocket tz Europe/London` (UTC until you set one).',
+    "AFK schedules: `/afk schedule add 3:30pm-4:30pm weekdays At school` (up to 5, overnight works). They go by the clock, not by whether you're online, because Yapin' doesn't tell bots who's online. Sending a message during a window turns it off until next time.",
     'React 💬 to any message and I DM you a copy (up to 20 an hour).',
     'Highlights: `/highlight add pizza` and I DM you when someone says it in a channel you can see. Up to 15 words, `/highlight pause` to snooze.',
     'Everything works in my DMs too: type **help** there.',

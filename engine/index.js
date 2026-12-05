@@ -11,6 +11,7 @@ import { createPrompts } from './prompts.js';
 import { createContext, createEphemeralTracker } from './context.js';
 import { createYapinApi } from './yapin-api.js';
 import { createFreshness } from './freshness.js';
+import { installPrefixes } from './prefixes.js';
 import { createSelfActions } from './self-actions.js';
 import { createAudit } from './audit.js';
 import { createTyping } from './typing.js';
@@ -185,6 +186,7 @@ export function createEngine({ bot, config = {}, store = createMemoryStore(), lo
   engine.scheduler = createScheduler({ store, log, engine, ...schedulerOptions });
   engine.freshness = createFreshness({ bot, engine, log, ...freshnessOptions });
   engine.freshness.install();
+  installPrefixes(engine);
   const MEMBER_EVENTS = new Set(['member_update', 'ban_add', 'ban_remove']);
   const handleFresh = bot.handle;
   const handleWithUpkeep = async (ev) => {

@@ -6,6 +6,7 @@ import { permName, friendly } from '../engine/errors.js';
 import { accept, reject, boolField } from '../engine/dashboard.js';
 import { HARD_CAP, parseLimit, readLimit, isUnlimited } from '../engine/limits.js';
 import { GLOBAL_KEY, CURRENCY, globalConfig, patchGlobalConfig, mergeOnce, canGiveCurrency, allowGiver, denyGiver, ownerIds, addSeason, seasonBoard, seasonScore, seasonName, onBoards, hiddenFromBoards, BOARD_HIDDEN_TEXT } from '../engine/global.js';
+import { bankRules, fixBank, bankShare, addSale, debitBank, bankLines, bankDigest, paidToday, BANK_DEFAULTS, BANK_HISTORY_MAX } from '../engine/bank.js';
 
 const ID = 'economy';
 const cid = (action, ...args) => customId(ID, action, ...args);
@@ -551,6 +552,64 @@ async function modLog(engine, sid, embed, key) {
   }
 }
 
+const readBank = (engine, sid) => fixBank(readDoc(engine, sid).bank);
+
+function mutateBank(engine, sid, fn) {
+  const out = mutate(engine, sid, (doc) => {
+    doc.bank = fixBank(doc.bank);
+    return fn(doc.bank);
+  });
+  try {
+    engine.dashboard?.markDirty?.(sid);
+  } catch (e) {
+    engine.log.debug('[economy] bank dashboard refresh failed', e?.message);
+  }
+  return out;
+}
+
+function creditSale(engine, sid, { price: cost, item, t }) {
+  const rules = bankRules(cfgOf(engine));
+  const p = Math.max(0, Math.floor(Number(cost) || 0));
+  const share = bankShare(p, rules.cut);
+  const credited = mutateBank(engine, sid, (bank) => addSale(bank, { amount: share, burned: p - share, item, t }));
+  return { share: credited, burned: p - credited };
+}
+
+async function bankAccess(ctx) {
+  const { engine, serverId: sid } = ctx;
+  if (!sid) return null;
+  if (engine.perms.atLeast(await ctx.level(), 'admin')) return 'admin';
+  const role = readBank(engine, sid).role;
+  if (!role) return null;
+  const m = await memberOf(engine, sid, ctx.userId);
+  return Array.isArray(m?.roles) && m.roles.includes(role) ? 'manager' : null;
+}
+
+async function needBank(ctx) {
+  if (await bankAccess(ctx)) return true;
+  const role = ctx.serverId ? readBank(ctx.engine, ctx.serverId).role : null;
+  const body = role ? 'Only admins and people with the bank manager role can pay from the server bank.' : 'Only admins can pay from the server bank. An admin can let a role help with `/shop bank role @Treasurer`.';
+  await ctx.ephemeral({ embeds: [dialog.denied(null, { title: role ? 'Admins and bank managers only' : 'Admins only', body })] });
+  return false;
+}
+
+function payFromBank(engine, sid, { by, byName, to, toName, amount, reason, bypass }) {
+  if (!Number.isSafeInteger(amount) || amount <= 0) return { bad: true };
+  const t = clock(engine);
+  const cfg = cfgOf(engine);
+  if (MAX_BALANCE - balanceOf(engine, to) < amount) return { full: true };
+  const daily = bypass ? null : bankRules(cfg).daily;
+  const res = mutateBank(engine, sid, (bank) => debitBank(bank, { amount, by, byName, to, toName, reason, t, daily }));
+  if (!res.ok) return res;
+  const label = clip(`Server bank${reason ? `: ${reason}` : ''}`, MAX_REASON);
+  const walletBal = mutateUsers(engine, (doc) => {
+    const u = ensureUser(doc, to, cfg, t);
+    change(u, amount, label, t);
+    return u.bal;
+  });
+  return { ok: true, bankBal: res.bal, walletBal, left: res.left };
+}
+
 function guardReason(engine, sid, roleId) {
   const core = engine.settings.core(sid);
   if ((core.adminRoles || []).includes(roleId)) return 'makes people a YapOS admin here';
@@ -612,15 +671,16 @@ async function shopView(engine, sid, mode = 'select') {
   const server = await engine.perms.server(sid).catch(() => null);
   const title = `🛒 ${server?.name ? `${plainName(server.name)} shop` : 'Shop'}`;
   if (!items.length) {
+    const banked = fixBank(doc.bank).bal > 0;
     return {
       embeds: [card({ title, body: 'The shop is empty right now.\n-# Admins can stock it: `/shop add role @Supporter 500` or `/shop add item "Golden ticket" 200`.', color: 'economy' })],
-      components: [],
+      components: banked ? [row(button('Server bank', cid('bank'), 'secondary', '🏦'))] : [],
     };
   }
   const lines = items.map((it) => `🛒 **${plainName(it.name)}** · ${price(cur, it.price)}${it.roleId ? ` · gives ${roleName(it.roleId)}` : ''}${stockText(it)}`);
   const body = `${lines.join('\n')}\n\n-# Pick something below to buy it. Earn ${cur.name} with /daily and /balance work.`;
   const embeds = [card({ title, body, color: 'economy' })];
-  const wallet = row(button('My wallet', cid('wallet'), 'secondary', '👛'));
+  const wallet = row(button('My wallet', cid('wallet'), 'secondary', '👛'), button('Server bank', cid('bank'), 'secondary', '🏦'));
   const soldOut = (it) => it.stock !== null && it.stock !== undefined && it.stock <= 0;
   if (mode === 'select') {
     const options = items.map((it) => ({
@@ -1121,8 +1181,10 @@ async function openBuy(ctx, itemId) {
   const have = balanceOf(engine, ctx.userId);
   if (have < item.price) return ctx.warn(`Not enough ${cur.name}`, `**${plainName(item.name)}** costs ${price(cur, item.price)} and you have ${price(cur, have)}. You need ${price(cur, item.price - have)} more.\n-# Earn ${cur.name} with /daily and /balance work.`);
   const ticket = buyTicket(engine, sid, ctx.userId, item);
+  const cut = bankRules(cfgOf(engine)).cut;
+  const bankLine = cut >= 100 ? "\n-# The price goes to this server's bank." : cut > 0 ? `\n-# ${cut}% of the price goes to this server's bank.` : '';
   return ctx.ephemeral({
-    embeds: [card({ title: `🛒 Buy ${plainName(item.name)}?`, body: `Price **${price(cur, item.price)}** · you have ${price(cur, have)}, so ${price(cur, have - item.price)} after.\n${roleLine}`, color: 'economy', footer: false })],
+    embeds: [card({ title: `🛒 Buy ${plainName(item.name)}?`, body: `Price **${price(cur, item.price)}** · you have ${price(cur, have)}, so ${price(cur, have - item.price)} after.\n${roleLine}${bankLine}`, color: 'economy', footer: false })],
     components: [row(button(`Buy for ${fmt(item.price)}`, cid('buyok', ticket, ctx.userId), 'success', '🛒'), button('Cancel', cid('buyno', ticket, ctx.userId), 'secondary'))],
   });
 }
@@ -1220,10 +1282,12 @@ async function buyNow(ctx, itemId, agreed) {
       return done(dialog.error("Couldn't give the role", `${why} Your ${price(cur, claim.cost)} went back to your wallet.`));
     }
   }
+  const sale = creditSale(engine, sid, { price: claim.cost, item: claim.name, t: clock(engine) });
   if (claim.limited) refreshShops(engine, sid).catch(() => {});
   const got = item.roleId ? `You now have the **@${roleName}** role. Enjoy!` : `It's in your inventory. See it with **/balance**.`;
+  const toBank = sale.share > 0 ? `\n-# ${fmt(sale.share)} ${cur.emoji} went to the server bank.` : '';
   return done(dialog.ok(`Bought ${plainName(item.name)}`, `${got}
-Paid ${price(cur, claim.cost)} · balance ${price(cur, res.bal)}`, { footer: false }));
+Paid ${price(cur, claim.cost)} · balance ${price(cur, res.bal)}${toBank}`, { footer: false }));
 }
 
 function releaseItem(engine, sid, itemId, limited) {
@@ -1245,13 +1309,169 @@ function refund(engine, sid, uid, itemId, claim) {
   releaseItem(engine, sid, itemId, claim.limited);
 }
 
-const SHOP_SUBS = ['add', 'remove', 'stock', 'price', 'buy', 'list'];
+const BANK_SUBS = ['pay', 'history', 'role'];
+const BANK_TRY = 'Try `/shop bank`, `/shop bank pay @sam 200 reason`, `/shop bank history` or `/shop bank role @Treasurer`.';
+
+async function runBank(ctx, tokens) {
+  if (!ctx.serverId) return ctx.warn('Servers only', 'Each server has its own bank, so use this inside a server.');
+  const sub = String(tokens[0] || '').toLowerCase();
+  if (!sub || ['show', 'panel', 'balance', 'info'].includes(sub)) return openBank(ctx);
+  if (['pay', 'give', 'send'].includes(sub)) return startBankPay(ctx, tokens.slice(1));
+  if (['history', 'log', 'hist'].includes(sub)) return (await needBank(ctx)) ? ctx.ephemeral(await bankHistoryView(ctx)) : undefined;
+  if (['role', 'manager', 'managers'].includes(sub)) return bankRole(ctx, tokens.slice(1));
+  const guess = didYouMean(sub, BANK_SUBS);
+  return ctx.warn("I didn't get that", `I don't know **${plainName(clip(sub, 30))}**.${guess.length ? ` Did you mean ${guess.map((g) => `**${g}**`).join(', ')}?` : ''}\n${BANK_TRY}`);
+}
+
+async function bankRoleName(engine, sid, roleId) {
+  if (!roleId) return null;
+  const roles = await engine.perms.roles(sid).catch(() => []);
+  const r = roles.find((x) => x.id === roleId);
+  return r ? plainName(r.name) : 'a deleted role';
+}
+
+async function bankView(ctx) {
+  const { engine, serverId: sid } = ctx;
+  const cur = currencyOf();
+  const bank = readBank(engine, sid);
+  const rules = bankRules(cfgOf(engine));
+  const now = clock(engine);
+  const bypass = engine.isBotOwner(ctx.userId);
+  const server = await engine.perms.server(sid).catch(() => null);
+  const roleName = await bankRoleName(engine, sid, bank.role);
+  const left = Math.max(0, rules.daily - paidToday(bank, ctx.userId, now));
+  const body = `${bankLines(bank, now, 5).join('\n') || 'Nothing yet. Shop sales land here.'}\n-# Pay with \`/shop bank pay @sam 200 reason\`. Payouts move ${cur.name}, they never make new ones.`;
+  const fields = [
+    { name: 'Balance', value: `${fmt(bank.bal)} ${plural(bank.bal, cur.name)} ${cur.emoji}`, inline: true },
+    { name: 'From each sale', value: rules.cut ? `${rules.cut}% of the price${rules.cut < 100 ? ', the rest is burned' : ''}` : 'Nothing (sales are burned)', inline: true },
+    { name: 'Your payouts today', value: bypass ? 'No limit (bot owner)' : `${fmt(left)} of ${fmt(rules.daily)} left`, inline: true },
+    { name: 'Who can pay', value: roleName ? `Admins and @${roleName}` : 'Admins only', inline: true },
+  ];
+  return {
+    embeds: [card({ title: `🏦 ${server?.name ? `${plainName(server.name)} bank` : 'Server bank'}`, body, fields, color: 'economy' })],
+    components: [row(button('Pay someone', cid('bankpayform'), 'primary', '💸'), button('History', cid('bankhist'), 'secondary', '📜'))],
+  };
+}
+
+async function bankHistoryView(ctx) {
+  const { engine, serverId: sid } = ctx;
+  const cur = currencyOf();
+  const bank = readBank(engine, sid);
+  const body = `${bankLines(bank, clock(engine), 20).join('\n') || `No ${cur.name} have moved yet.`}\n-# Balance now: ${price(cur, bank.bal)} · the last ${BANK_HISTORY_MAX} entries are kept.`;
+  return { embeds: [card({ title: '📜 Bank history', body, color: 'economy' })] };
+}
+
+async function openBank(ctx) {
+  const { engine, serverId: sid } = ctx;
+  if (!sid) return ctx.warn('Servers only', 'Each server has its own bank, so use this inside a server.');
+  if (!(await bankAccess(ctx))) {
+    const cur = currencyOf();
+    const cut = bankRules(cfgOf(engine)).cut;
+    const { bal, role } = readBank(engine, sid);
+    const payers = role ? 'admins and bank managers' : 'admins';
+    return ctx.info('Server bank', `This server's bank has ${price(cur, bal)}. ${cut > 0 ? `${cut}% of every shop sale goes into it, and ${payers} pay members from it.` : `${role ? 'Admins and bank managers' : 'Admins'} pay members from it.`}`);
+  }
+  return ctx.ephemeral(await bankView(ctx));
+}
+
+const dailyText = (cur, left, daily) => `You can pay out ${price(cur, left)} more today (the limit is ${price(cur, daily)} a day per person). It resets at midnight UTC.`;
+const badBankAmount = (cur) => `Pay a whole number of ${cur.name}, from 1 up, like \`/shop bank pay @sam 200\`.`;
+const tooBigText = (cur, max) => `Each payout can be up to ${price(cur, max)} (the bot owner's limit). Split it up or ask the bot owner.`;
+
+function typedBankPay(tokens) {
+  const { amount, before, after } = splitAmount(tokens);
+  return { amount, who: before.join(' ').trim(), why: after.join(' ') };
+}
+
+function formBankPay(values) {
+  const text = String(values?.amount ?? '').trim();
+  const amount = text ? parseAmount(text) : null;
+  return { amount: text && amount === null ? NaN : amount, who: String(values?.user ?? '').trim(), why: String(values?.reason ?? '') };
+}
+
+async function startBankPay(ctx, tokens, form = null) {
+  const { engine, serverId: sid } = ctx;
+  if (!(await needBank(ctx))) return undefined;
+  const cur = currencyOf();
+  const { amount, who, why } = form ? formBankPay(form) : typedBankPay(tokens);
+  const reason = clip(readableMentions(why).replace(/\s+/g, ' ').trim(), MAX_REASON);
+  if (amount === null || !who) return ctx.warn('Pay who, and how much?', 'Try `/shop bank pay @sam 200 event prize`.');
+  if (!validAmount(amount) || !Number.isSafeInteger(amount)) return ctx.warn("That amount didn't work", badBankAmount(cur));
+  const target = await findMember(ctx, who, 'who to pay');
+  if (target.problem) return ctx.warn(...target.problem);
+  if (isBotMember(engine, target.member, target.id)) return ctx.warn(`Bots can't take ${cur.name}`, 'Pay a person instead.');
+  if (target.id === ctx.userId && (await ctx.level()) !== 'owner') return ctx.warn("You can't pay yourself", 'Another admin or bank manager has to pay you from the bank.');
+  const bypass = engine.isBotOwner(ctx.userId);
+  const rules = bankRules(cfgOf(engine));
+  if (!bypass && amount > rules.maxPay) return ctx.warn('That payout is too big', tooBigText(cur, rules.maxPay));
+  const bank = readBank(engine, sid);
+  if (bank.bal < amount) return ctx.warn("The bank doesn't have that much", `The bank has ${price(cur, bank.bal)} and you tried to pay ${price(cur, amount)}.`);
+  const done = paidToday(bank, ctx.userId, clock(engine));
+  if (!bypass && done + amount > rules.daily) return ctx.warn('Daily bank limit reached', dailyText(cur, Math.max(0, rules.daily - done), rules.daily));
+  if (amount > PAY_CONFIRM_OVER) {
+    const s = engine.router.session({ kind: 'bank', sid, by: ctx.userId, to: target.id, amount, reason, name: target.name });
+    return ctx.ephemeral({
+      embeds: [dialog.warn('Big payout', `Pay ${money(cur, amount)} ${cur.emoji} from the bank to **${target.name}**?${reason ? `\nReason: ${plainName(reason)}` : ''}\nThe bank will have ${price(cur, bank.bal - amount)} left. Payouts can't be taken back.`)],
+      components: [row(button(`Pay ${fmt(amount)}`, cid('bankok', s, ctx.userId), 'success', '💸'), button('Cancel', cid('bankno', s, ctx.userId), 'secondary'))],
+    });
+  }
+  return finishBankPay(ctx, { to: target.id, name: target.name, amount, reason }, 'reply');
+}
+
+async function finishBankPay(ctx, p, how) {
+  const { engine, serverId: sid } = ctx;
+  const cur = currencyOf();
+  const byName = await displayName(engine, sid, ctx.userId);
+  const bypass = engine.isBotOwner(ctx.userId);
+  const r = payFromBank(engine, sid, { by: ctx.userId, byName, to: p.to, toName: p.name, amount: p.amount, reason: p.reason ? plainName(p.reason) : '', bypass });
+  const show = (embed) => (how === 'update' ? ctx.update({ embeds: [embed], components: [] }) : ctx.ephemeral({ embeds: [embed] }));
+  if (!r.ok) {
+    if (r.short !== undefined) return show(dialog.warn("The bank doesn't have that much", `The bank has ${price(cur, r.short)} now, so ${price(cur, p.amount)} didn't go through.`));
+    if (r.overDaily !== undefined) return show(dialog.warn('Daily bank limit reached', dailyText(cur, r.overDaily, r.daily)));
+    if (r.full) return show(dialog.warn('Their wallet is full', `**${p.name}** can't hold that many more ${cur.name}. Nothing was paid.`));
+    return show(dialog.warn("That amount didn't work", badBankAmount(cur)));
+  }
+  const why = p.reason ? `\nReason: ${plainName(p.reason)}` : '';
+  const embed = card({ title: `🏦 ${byName} paid ${p.name} from the bank`, body: `${money(cur, p.amount)} ${cur.emoji} sent.${why}\nThe bank has ${price(cur, r.bankBal)} left.`, color: 'economy', footer: false });
+  const out = how === 'update' ? await ctx.update({ embeds: [embed], components: [] }) : await ctx.reply({ embeds: [embed] });
+  await modLog(engine, sid, card({ title: '🏦 Bank payout', body: `**${byName}** paid ${money(cur, p.amount)} ${cur.emoji} from the server bank to **${p.name}**.${why}\nBank balance: ${price(cur, r.bankBal)}`, color: 'economy' }), null);
+  return out;
+}
+
+async function bankRole(ctx, tokens) {
+  const { engine, serverId: sid } = ctx;
+  await ctx.require('admin');
+  const words = tokens.map((x) => String(x ?? '').trim()).filter(Boolean);
+  const current = readBank(engine, sid).role;
+  if (!words.length) {
+    const name = await bankRoleName(engine, sid, current);
+    return ctx.info('Bank manager role', current
+      ? `People with **@${name}** can pay from the bank, up to the limits. Change it with \`/shop bank role @Treasurer\` or turn it off with \`/shop bank role off\`.`
+      : 'Only admins can pay from the bank right now. Let a role help with `/shop bank role @Treasurer`.');
+  }
+  const actor = await displayName(engine, sid, ctx.userId);
+  if (['off', 'none', 'clear', 'remove'].includes(words[0].toLowerCase())) {
+    mutateBank(engine, sid, (bank) => { bank.role = null; });
+    await modLog(engine, sid, card({ title: '🏦 Bank manager role', body: `**${actor}** removed the bank manager role. Only admins can pay from the bank now.`, color: 'economy' }), null);
+    return ctx.ok('Bank manager role removed', 'Only admins can pay from the server bank now.');
+  }
+  const q = words.join(' ');
+  const role = await ctx.findRole(q);
+  if (!role) return ctx.warn("I couldn't find that role", `Nothing here matches **${plainName(clip(q, 40))}**. Try a mention, like @Treasurer.`);
+  if (isEveryone(role, sid)) return ctx.warn("That role won't work", 'Everyone has @everyone, so pick a smaller role.');
+  mutateBank(engine, sid, (bank) => { bank.role = role.id; });
+  await modLog(engine, sid, card({ title: '🏦 Bank manager role', body: `**${actor}** let **@${plainName(role.name)}** pay from the server bank.`, color: 'economy' }), null);
+  return ctx.ok('Bank manager role saved', `People with **@${plainName(role.name)}** can now pay members from the server bank, up to the limits.`);
+}
+
+const SHOP_SUBS = ['add', 'remove', 'stock', 'price', 'buy', 'list', 'bank'];
 
 async function runShop(ctx) {
   const tokens = ctx.argv.length ? ctx.argv : tokenize(ctx.args);
   const sub = (tokens[0] || '').toLowerCase();
   const rest = tokens.slice(1);
   if (!sub || sub === 'list' || sub === 'show') return postShop(ctx);
+  if (['bank', 'treasury', 'vault'].includes(sub)) return runBank(ctx, rest);
   if (sub === 'buy') {
     const item = findItem(readDoc(ctx.engine, ctx.serverId).items, rest.join(' '));
     if (!item) return ctx.warn("I couldn't find that item", 'Run **/shop** to see what is for sale.');
@@ -1402,13 +1622,15 @@ async function settingsView(ctx) {
   const list = ranked(engine);
   const total = list.reduce((a, x) => Math.min(Number.MAX_SAFE_INTEGER, a + x.bal), 0);
   const items = readDoc(engine, sid).items;
+  const bank = readBank(engine, sid);
+  const rules = bankRules(cfg);
   const work = cfg.workEnabled !== false;
   const fields = [
     { name: 'Currency', value: `${cur.emoji} ${cur.name} · the same everywhere`, inline: true },
     { name: 'Daily', value: clampSetting(cfg.dailyAmount, 100) > 0 ? `${price(cur, clampSetting(cfg.dailyAmount, 100))} · streak bonus up to +${STREAK_MAX}%` : 'Off', inline: true },
     { name: 'Work', value: `${onOff(work)} · ${fmt(clampSetting(cfg.workMin, 20))} to ${fmt(clampSetting(cfg.workMax, 80))} ${cur.emoji}, once an hour`, inline: false },
     { name: 'Starting balance', value: price(cur, clampSetting(cfg.startBalance, 0)), inline: true },
-    { name: 'Shop', value: `${items.length}/${MAX_ITEMS} items here`, inline: true },
+    { name: 'Shop and bank', value: `${items.length}/${MAX_ITEMS} items · bank ${price(cur, bank.bal)} · ${rules.cut}% of each sale goes to the bank`, inline: true },
     { name: `People with ${cur.name}`, value: `${fmt(list.length)} · ${price(cur, total)} in total`, inline: true },
     { name: 'YapOS Party', value: partyText(partyRates(cfg)), inline: false },
     { name: 'Activity pay', value: payText(activityPay(cfg)), inline: false },
@@ -1416,7 +1638,7 @@ async function settingsView(ctx) {
     { name: 'Server events', value: limitsText(eventLimits(cfg)), inline: false },
   ];
   const body = `Wallets are shared across every server. Earn rates are set once for the whole bot, so only the bot owner can change them. Your shop stays yours.
-Typed settings: \`/economy give @sam 100\` · \`/economy take @sam 50\` · \`/economy reset @sam\` · \`/economy daily 150\` · \`/economy work 20 80\` · \`/economy allow @sam\` · \`/economy party 25 100 500 50\` · \`/economy earn 3 1 10 500\` · \`/economy streak 50 100 200\` · \`/economy events 2 48 30\``;
+Typed settings: \`/economy give @sam 100\` · \`/economy take @sam 50\` · \`/economy reset @sam\` · \`/economy daily 150\` · \`/economy work 20 80\` · \`/economy allow @sam\` · \`/economy party 25 100 500 50\` · \`/economy earn 3 1 10 500\` · \`/economy streak 50 100 200\` · \`/economy events 2 48 30\` · \`/economy bank 100 10k 50k\``;
   const rate = [
     button('Daily amount', cid('dailyform'), 'secondary', '📅'),
     button(work ? 'Work: on' : 'Work: off', cid('twork'), work ? 'success' : 'secondary', '💼'),
@@ -1433,6 +1655,7 @@ Typed settings: \`/economy give @sam 100\` · \`/economy take @sam 50\` · \`/ec
     button('Activity pay', cid('payform'), 'secondary', '💬'),
     button('Streak rewards', cid('streakform'), 'secondary', '🔥'),
     button('Event limits', cid('evlimitform'), 'secondary', '🎪'),
+    button('Server banks', cid('bankform'), 'secondary', '🏦'),
   ];
   return {
     embeds: [card({ title: `${ICONS.economy} Economy settings`, body, fields, color: 'economy' })],
@@ -1712,6 +1935,60 @@ async function saveLimits(ctx, tokens) {
   return ctx.ok('Event limits saved', next.mult <= 1 ? 'Server events are off everywhere. Events already running finish on time.' : `Admins can run events ${limitsText(next)}.`);
 }
 
+const BANK_HELP = 'Try `/economy bank 100 10k 50k` (share of each shop sale that goes to the server bank in %, most per payout, most a person can pay out a day) or `/economy bank cut 80`. The rest of each sale is burned.';
+const BANK_OWNER_ONLY = 'Only the bot owner can change how server banks work.';
+const BANK_NAMES = { cut: 'cut', share: 'cut', max: 'maxPay', payout: 'maxPay', daily: 'daily', day: 'daily' };
+
+function bankRulesText(r) {
+  return `${r.cut}% of each shop sale goes to that server's bank${r.cut < 100 ? ` and ${100 - r.cut}% is burned` : ''} · payouts up to ${fmt(r.maxPay)} ${CURRENCY.emoji} each · ${fmt(r.daily)} ${CURRENCY.emoji} a day per person paying · the bot owner has no limits`;
+}
+
+function cutIn(text) {
+  const t = String(text ?? '').trim().replace(/%$/, '');
+  if (!/^\d{1,3}$/.test(t)) return null;
+  const n = Number(t);
+  return n >= 0 && n <= 100 ? n : null;
+}
+
+async function saveBankRules(ctx, tokens) {
+  if (!ctx.engine.isBotOwner(ctx.userId)) {
+    await ctx.ephemeral({ embeds: [dialog.denied(null, { title: 'Owner only', body: BANK_OWNER_ONLY })] });
+    return undefined;
+  }
+  const now = bankRules(cfgOf(ctx.engine));
+  const list = tokens.map((x) => String(x ?? '').trim()).filter(Boolean);
+  if (!list.length) return ctx.info('Server banks', `${bankRulesText(now)}\n${BANK_HELP}`);
+  const next = { ...now };
+  const pairs = [];
+  if (BANK_NAMES[list[0].toLowerCase()]) {
+    for (let i = 0; i < list.length; i += 2) {
+      const key = BANK_NAMES[list[i].toLowerCase()];
+      if (!key) return ctx.warn("That didn't work", `I don't know **${plainName(clip(list[i], 20))}**. ${BANK_HELP}`);
+      pairs.push([key, list[i + 1]]);
+    }
+  } else {
+    ['cut', 'maxPay', 'daily'].forEach((key, i) => { if (list[i] !== undefined) pairs.push([key, list[i]]); });
+  }
+  for (const [key, text] of pairs) {
+    if (key === 'cut') {
+      const n = cutIn(text);
+      if (n === null) return ctx.warn("That share didn't work", `Use 0 to 100 percent. ${BANK_HELP}`);
+      next.cut = n;
+    } else {
+      const n = numberIn(text, { min: 1 });
+      if (n === null) return ctx.warn("That limit didn't work", `Use a whole number of ${CURRENCY.name} from 1 up, like 10k. ${BANK_HELP}`);
+      next[key] = n;
+    }
+  }
+  patchCfg(ctx, { bankCut: next.cut, bankMaxPay: next.maxPay, bankDaily: next.daily });
+  return ctx.ok('Bank rules saved', `${bankRulesText(next)}. This is the same in every server.`);
+}
+
+const bankOwner = (run) => admin(async (ctx) => {
+  if (!ctx.engine.isBotOwner(ctx.userId)) return ctx.ephemeral({ embeds: [dialog.denied(null, { title: 'Owner only', body: BANK_OWNER_ONLY })] });
+  return run(ctx);
+});
+
 function eventState(engine, sid, t = clock(engine)) {
   const doc = readDoc(engine, sid);
   const limits = eventLimits(cfgOf(engine));
@@ -1815,7 +2092,7 @@ async function runEvent(ctx) {
   return ctx.warn("I didn't get that", `I don't know **${plainName(clip(sub, 30))}**.${guess.length ? ` Did you mean ${guess.map((g) => `**${g}**`).join(', ')}?` : ''}\nTry \`/event\`, \`/event xp 48h\`, \`/event shards 24h\` or \`/event stop\`.`);
 }
 
-const ECON_SUBS = ['give', 'take', 'reset', 'daily', 'work', 'start', 'allow', 'deny', 'givers', 'settings', 'party', 'earn', 'streak', 'events'];
+const ECON_SUBS = ['give', 'take', 'reset', 'daily', 'work', 'start', 'allow', 'deny', 'givers', 'settings', 'party', 'earn', 'streak', 'events', 'bank'];
 
 const globalField = (field) => ({
   ...field,
@@ -1857,6 +2134,22 @@ const DASHBOARD = [
   globalField(boolField({ key: 'workEnabled', label: '/balance work enabled', help: `Lets people earn ${CURRENCY.name} once an hour with /balance work.` })),
   globalField(boolField({ key: 'begEnabled', label: '/beg enabled', help: `Lets people beg for a few ${CURRENCY.name}.` })),
   globalField(amountField('startBalance', 'Starting balance', `${CURRENCY.name} every new wallet starts with. Existing wallets do not change.`, 0, START_HELP)),
+  {
+    key: 'bankBalance', label: 'Server bank', type: 'string', owner: true,
+    help: `${CURRENCY.name} from this server's shop sales. Admins, and a bank manager role if one is set, pay members from it.`,
+    note: 'Pay members from it with /shop bank pay @sam 200.',
+    read: (cfg, core, sid) => {
+      if (!eng || !sid) return null;
+      const b = readBank(eng, sid);
+      return `${fmt(b.bal)} ${CURRENCY.name} · ${fmt(b.paid)} paid out so far`;
+    },
+  },
+  {
+    key: 'bankRecent', label: 'Recent bank activity', type: 'string', owner: true,
+    help: 'The latest shop sales and payouts.',
+    note: 'See more with /shop bank history.',
+    read: (cfg, core, sid) => (eng && sid ? bankDigest(readBank(eng, sid), clock(eng), 4) : null),
+  },
 ];
 
 async function runEconomy(ctx) {
@@ -1887,6 +2180,7 @@ async function runEconomy(ctx) {
   if (['chat', 'voice', 'levelup', 'weekly'].includes(sub)) return saveActivityPay(ctx, tokens);
   if (sub === 'streak' || sub === 'streaks') return saveStreak(ctx, rest);
   if (sub === 'events' || sub === 'event') return saveLimits(ctx, rest);
+  if (sub === 'bank' || sub === 'banks') return saveBankRules(ctx, rest);
   const guess = didYouMean(sub, ECON_SUBS);
   return ctx.warn("I didn't get that", `I don't know **${plainName(clip(sub, 30))}**.${guess.length ? ` Did you mean ${guess.map((g) => `**${g}**`).join(', ')}?` : ''}
 Try \`/economy\` on its own for the settings panel.`);
@@ -1922,13 +2216,16 @@ export const { setup, teardown, check } = defineApp({
     activityPay: { ...PAY_DEFAULTS },
     streakRewards: { ...STREAK_DEFAULTS },
     eventLimits: { ...EVENT_DEFAULTS },
+    bankCut: BANK_DEFAULTS.cut,
+    bankMaxPay: BANK_DEFAULTS.maxPay,
+    bankDaily: BANK_DEFAULTS.daily,
   },
 
   commands: {
     daily: { description: 'Claim your daily Shards: /daily, /daily weekly (weekly bonus), /daily earn (all ways to earn)', run: runDaily },
     beg: { description: 'Beg for a few Shards. Sometimes people help, sometimes not: /beg', run: doBeg },
     balance: { description: 'Your wallet: /balance, /balance @sam, /balance pay @sam 50, work, top, history', run: (ctx) => runBalance(ctx) },
-    shop: { description: 'The server shop: /shop, /shop buy Name. Admins: /shop add role @Supporter 500', run: runShop },
+    shop: { description: 'The server shop: /shop, /shop buy Name, /shop bank. Admins: /shop add role @Supporter 500', run: runShop },
     economy: { description: 'Economy settings: /economy give @sam 100, take, reset @sam, daily 150, allow @sam', perm: 'admin', run: runEconomy },
     event: { description: 'Server events: /event, admins: /event xp 48h (Double XP), /event shards 24h, /event stop', run: runEvent },
   },
@@ -2034,6 +2331,38 @@ export const { setup, teardown, check } = defineApp({
     }),
     evsave: admin((ctx) => startEvent(ctx, ctx.argv[0], [String(ctx.values?.hours ?? '').trim()].filter(Boolean))),
     evstop: admin((ctx) => stopEvent(ctx, 'update')),
+    bank: { run: openBank },
+    bankpayform: { run: async (ctx) => ((await needBank(ctx)) ? ctx.form({ title: 'Pay from the bank', action: 'bankpaysave', fields: [
+      { id: 'user', label: 'Who? (@name or username)', style: 'short', placeholder: '@sam', max: 100 },
+      { id: 'amount', label: `How many ${CURRENCY.name}?`, style: 'short', placeholder: '200', max: 20 },
+      { id: 'reason', label: 'Reason (optional)', style: 'short', required: false, max: MAX_REASON },
+    ] }) : undefined) },
+    bankpaysave: { run: (ctx) => startBankPay(ctx, null, ctx.values || {}) },
+    bankhist: { run: async (ctx) => ((await needBank(ctx)) ? ctx.ephemeral(await bankHistoryView(ctx)) : undefined) },
+    bankok: ownerOnly(1, async (ctx) => {
+      const { engine } = ctx;
+      const s = engine.router.getSession(ctx.argv[0]);
+      if (!s || s.kind !== 'bank' || s.sid !== ctx.serverId || s.by !== ctx.userId) return ctx.update({ embeds: [dialog.info('Already handled', 'This payout was already sent, canceled or expired. Nothing more was paid.')], components: [] });
+      engine.router.dropSession(ctx.argv[0]);
+      if (!(await needBank(ctx))) return undefined;
+      const rules = bankRules(cfgOf(engine));
+      if (!engine.isBotOwner(ctx.userId) && s.amount > rules.maxPay) return ctx.update({ embeds: [dialog.warn('That payout is too big', tooBigText(currencyOf(), rules.maxPay))], components: [] });
+      return finishBankPay(ctx, s, 'update');
+    }),
+    bankno: ownerOnly(1, (ctx) => {
+      const s = ctx.engine.router.getSession(ctx.argv[0]);
+      if (s?.kind === 'bank' && s.by === ctx.userId) ctx.engine.router.dropSession(ctx.argv[0]);
+      return ctx.update({ embeds: [dialog.info('Canceled', 'Nothing was paid from the bank.')], components: [] });
+    }),
+    bankform: bankOwner((ctx) => {
+      const r = bankRules(cfgOf(ctx.engine));
+      return ctx.form({ title: 'Server banks', action: 'banksave', fields: [
+        { id: 'cut', label: 'Share of each sale for the bank (0 to 100%)', style: 'short', value: String(r.cut), max: 20 },
+        { id: 'max', label: 'Most Shards per payout', style: 'short', value: String(r.maxPay), max: 20 },
+        { id: 'daily', label: 'Most a person can pay out a day', style: 'short', value: String(r.daily), max: 20 },
+      ] });
+    }),
+    banksave: bankOwner((ctx) => saveBankRules(ctx, [ctx.values?.cut, ctx.values?.max, ctx.values?.daily].map((v) => String(v ?? '').trim() || 'x'))),
   },
 
   yap: [
@@ -2043,6 +2372,7 @@ export const { setup, teardown, check } = defineApp({
     { words: ['beg', 'plead'], run: doBeg },
     { words: ['balance', 'bal', 'wallet', 'coins', 'shards', 'money'], run: (ctx) => runBalance(ctx, ctx.argv) },
     { words: ['pay', 'work', 'richest'], run: (ctx) => runBalance(ctx, [ctx.word, ...ctx.argv]) },
+    { words: ['bank', 'treasury'], run: (ctx) => runShopTokens(ctx, ['bank', ...ctx.argv]) },
     { words: ['shop', 'store', 'buy'], run: (ctx) => (ctx.word === 'buy' ? runShopTokens(ctx, ['buy', ...ctx.argv]) : runShopTokens(ctx, ctx.argv)) },
     {
       words: ['economy'],
@@ -2090,6 +2420,11 @@ export const { setup, teardown, check } = defineApp({
       return ev ? { kind: ev.kind, mult: Number(ev.mult) || 1, startedAt: ev.startedAt, endsAt: ev.endsAt, name: boostName(ev.kind, Number(ev.mult) || 1) } : null;
     },
     eventBanner: (sid) => eventBanner(engine, sid),
+    bank: (sid) => {
+      const b = readBank(engine, sid);
+      return { balance: b.bal, role: b.role, income: b.income, paid: b.paid, burned: b.burned, history: b.hist.map((e) => ({ ...e })) };
+    },
+    bankRules: () => bankRules(cfgOf(engine)),
     streak: (uid) => {
       const u = readUsers(engine).users[uid];
       const t = clock(engine);
@@ -2117,6 +2452,8 @@ export const { setup, teardown, check } = defineApp({
     `YapOS Party pays ${CURRENCY.name} with no daily limit: ${PARTY_DEFAULTS.play} for every game with 2 or more signed-in players, ${PARTY_DEFAULTS.win} more for a win, ${Math.round((PARTY_DEFAULTS.win * PARTY_PLACE.second) / 100)} for 2nd and ${Math.round((PARTY_DEFAULTS.win * PARTY_PLACE.third) / 100)} for 3rd in scored games with ${PARTY_PLACE.min} or more players, a win streak bonus of +${PARTY_WIN_STREAK.step}% of a win for each win in a row after the first (up to +${PARTY_WIN_STREAK.max}%), ${PARTY_DEFAULTS.tournament} for a tournament win, ${PARTY_DEFAULTS.prediction} for a right prediction and ${PARTY_DAILY_PUZZLE} for each daily puzzle, plus a puzzle streak bonus (by default). Games played back to back faster than 30 seconds pay nothing extra, and banned players earn nothing.`,
     `More ways to earn: chatting pays ${PAY_DEFAULTS.chat} at most once a minute, voice with friends ${PAY_DEFAULTS.voice} a minute, each new level ${PAY_DEFAULTS.levelup} × the level, and /daily weekly ${PAY_DEFAULTS.weekly} every 7 days (by default). Clan members get +${Math.round(CLAN_PAY_BONUS * 100)}% on chat and voice pay. See it all with /balance earn or /daily earn.`,
     'Bot owner: /economy earn 3 1 10 500 sets chat, voice, level-up and weekly pay, /economy earn chat 5 changes one, and /economy party 25 100 500 50 sets Party pay.',
+    `Server bank: when someone buys from /shop, the price goes to this server's bank (all of it by default). Admins, and a bank manager role if set with /shop bank role @Treasurer, pay members from it with /shop bank pay @sam 200 reason. Payouts move ${CURRENCY.name}, they never make new ones.`,
+    `Bank limits: by default each payout can be up to ${BANK_DEFAULTS.maxPay.toLocaleString('en-US')} and each person can pay out ${BANK_DEFAULTS.daily.toLocaleString('en-US')} a day. Payouts over 1,000 ask to confirm, and every payout goes to the mod log. Bot owner: /economy bank 100 10k 50k sets the share of each sale, the payout limit and the daily limit.`,
   ],
 
   init: (engine) => {
