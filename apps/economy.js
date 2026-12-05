@@ -67,6 +67,10 @@ const EVENT_KINDS = Object.freeze({ xp: { name: 'XP', icon: '⚡' }, shards: { n
 const BOOSTED_REASON = /^(?:Trivia win|Daily quest\b.*|Chatting|Voice time|Weekly bonus)$/i;
 const OWNER_ONLY_EARN = `Only the bot owner can change how many ${CURRENCY.name} people earn.`;
 const OWNER_ONLY_MOVE = `Only the bot owner can hand out or take ${CURRENCY.name}.`;
+export const ROB_RULES = Object.freeze({ chance: 0.45, minPct: 5, maxPct: 20, maxTake: 500, finePct: 10, minFine: 25, victimMin: 100, robberMin: 50, cooldownMs: HOUR, shieldMs: 2 * HOUR, activeMs: DAY });
+const CHAT_STAMP_MS = 10 * 60_000;
+const CHAT_MAX = 5000;
+const CHAT_KEEP = 4000;
 
 const BEG_YES = [
   'A kind stranger dropped {amount} in your cup.',
@@ -860,7 +864,7 @@ async function claimWeekly(ctx) {
   return ctx.reply({ embeds: [card({ title: `🗓️ +${fmt(res.got)} ${plural(res.got, cur.name)} weekly bonus`, body: `Balance **${fmt(res.bal)}** · next weekly bonus in ${spanText(WEEK_MS)}${boost}`, color: 'economy', footer: false })] });
 }
 
-function earnLines(engine) {
+function earnLines(engine, sid = null) {
   const cfg = cfgOf(engine);
   const cur = currencyOf();
   const pay = activityPay(cfg);
@@ -878,11 +882,12 @@ function earnLines(engine) {
   lines.push(`🎉 **YapOS Party**: ${partyText(party)}. The daily puzzle pays ${price(cur, PARTY_DAILY_PUZZLE)} per puzzle and up to ${price(cur, PARTY_DAILY_STREAK.max)} more for a streak.`);
   lines.push('📜 **/quests**: three daily quests, each with its own reward. **/achievements** pay a one-time reward too.');
   lines.push('🎲 **Games and trivia**: win bets in /games and trivia prizes.');
+  if (!sid || robOn(engine, sid)) lines.push(`🦝 **/rob @sam**: a ${Math.round(ROB_RULES.chance * 100)}% chance to take ${ROB_RULES.minPct} to ${ROB_RULES.maxPct}% of someone's ${cur.name} (up to ${fmt(ROB_RULES.maxTake)}) once an hour. Get caught and you pay them a fine.`);
   return lines;
 }
 
-function earnView(engine) {
-  const body = `${earnLines(engine).join('\n')}\n-# Chat, voice and level-up pay is silent, so it never adds messages to the channel. A server event can boost /daily, weekly, work, chat, voice and quests.`;
+function earnView(engine, sid = null) {
+  const body = `${earnLines(engine, sid).join('\n')}\n-# Chat, voice and level-up pay is silent, so it never adds messages to the channel. A server event can boost /daily, weekly, work, chat, voice and quests.`;
   return {
     embeds: [card({ title: `💡 Ways to earn ${CURRENCY.name}`, body: clip(body, 4000), color: 'economy' })],
     components: [row([button('Daily', cid('daily'), 'success', '📅'), button('Weekly', cid('weekly'), 'secondary', '🗓️'), button('Wallet', cid('wallet'), 'secondary', '💰')])],
@@ -902,7 +907,7 @@ function clanOf(engine, uid) {
 
 function trackersOf(engine) {
   let t = payTrackers.get(engine);
-  if (!t) payTrackers.set(engine, (t = { chat: new Map(), voice: new Map() }));
+  if (!t) payTrackers.set(engine, (t = { chat: new Map(), voice: new Map(), spoke: new Map() }));
   return t;
 }
 
@@ -963,7 +968,7 @@ async function runDaily(ctx) {
   const tokens = ctx.argv?.length ? ctx.argv : tokenize(ctx.args);
   const sub = String(tokens[0] || '').toLowerCase();
   if (['weekly', 'week'].includes(sub)) return claimWeekly(ctx);
-  if (['earn', 'ways', 'how'].includes(sub)) return ctx.reply(earnView(ctx.engine));
+  if (['earn', 'ways', 'how'].includes(sub)) return ctx.reply(earnView(ctx.engine, ctx.serverId));
   return claimDaily(ctx);
 }
 
@@ -1156,8 +1161,154 @@ async function runBalance(ctx, tokensIn) {
   if (['history', 'log', 'hist'].includes(sub)) return showHistory(ctx, rest.join(' '));
   if (sub === 'daily') return claimDaily(ctx);
   if (['weekly', 'week'].includes(sub)) return claimWeekly(ctx);
-  if (['earn', 'earning', 'ways', 'income', 'how'].includes(sub)) return ctx.reply(earnView(ctx.engine));
+  if (['earn', 'earning', 'ways', 'income', 'how'].includes(sub)) return ctx.reply(earnView(ctx.engine, ctx.serverId));
+  if (sub === 'rob') return runRob(ctx, rest);
   return showWallet(ctx, tokens.join(' '));
+}
+
+const ROB_ON_WORDS = ['on', 'enable', 'enabled', 'yes', 'true', 'allow'];
+const ROB_OFF_WORDS = ['off', 'disable', 'disabled', 'no', 'false', 'deny'];
+
+function robOn(engine, sid) {
+  if (!sid || sid === GLOBAL_KEY) return true;
+  return engine.settings.appConfig(sid, ID).robEnabled !== false;
+}
+
+function setRobOn(engine, sid, on) {
+  engine.settings.patchApp(sid, ID, { robEnabled: !!on });
+  try {
+    engine.dashboard?.markDirty?.(sid);
+  } catch (e) {
+    engine.log.debug('[economy] rob setting dashboard refresh failed', e?.message);
+  }
+}
+
+function stampChat(doc, uid, t) {
+  const chat = doc.chat && typeof doc.chat === 'object' && !Array.isArray(doc.chat) ? doc.chat : {};
+  delete chat[uid];
+  chat[uid] = t;
+  const ids = Object.keys(chat);
+  if (ids.length > CHAT_MAX) {
+    for (const id of ids) if (!(t - (Number(chat[id]) || 0) < ROB_RULES.activeMs)) delete chat[id];
+    const left = Object.keys(chat);
+    for (const id of left.slice(0, Math.max(0, left.length - CHAT_KEEP))) delete chat[id];
+  }
+  doc.chat = chat;
+}
+
+async function onChat(ctx, msg) {
+  const { engine } = ctx;
+  const sid = typeof msg?.server_id === 'string' && msg.server_id ? msg.server_id : null;
+  const uid = typeof msg?.author_id === 'string' && msg.author_id ? msg.author_id : null;
+  if (!sid || !uid || msg.dm || msg.is_dm || msg.author_bot || msg.webhook_id || msg.command || uid === botId(engine)) return;
+  const t = clock(engine);
+  const { spoke } = trackersOf(engine);
+  const key = `${sid}:${uid}`;
+  const last = spoke.get(key);
+  if (last !== undefined && t >= last && t - last < CHAT_STAMP_MS) return;
+  trackSet(spoke, key, t);
+  mutate(engine, sid, (doc) => stampChat(doc, uid, t));
+}
+
+function chattedHere(engine, sid, uid, t) {
+  const chat = readDoc(engine, sid).chat;
+  const at = chat && typeof chat === 'object' ? Number(chat[uid]) || 0 : 0;
+  return at > 0 && t - at < ROB_RULES.activeMs;
+}
+
+function walletFor(engine, uid) {
+  return readUsers(engine).users[uid] || blankUser(clampSetting(cfgOf(engine).startBalance, 0), 0);
+}
+
+function robBlock(r, v, t) {
+  const last = Number(r.lastRob) || 0;
+  if (last && t - last < ROB_RULES.cooldownMs) return { wait: last + ROB_RULES.cooldownMs - t };
+  if ((r.bal || 0) < ROB_RULES.robberMin) return { poor: r.bal || 0 };
+  const safe = Number(v.robSafeUntil) || 0;
+  if (safe > t) return { shield: safe - t };
+  if ((v.bal || 0) < ROB_RULES.victimMin) return { broke: true };
+  return null;
+}
+
+function robWallets(engine, { robber, victim, robberName, victimName, win, pct, t }) {
+  const cfg = cfgOf(engine);
+  return mutateUsers(engine, (doc) => {
+    const r = ensureUser(doc, robber, cfg, t);
+    const v = ensureUser(doc, victim, cfg, t);
+    if (!doc.users[robber]) doc.users[robber] = r;
+    const problem = robBlock(r, v, t);
+    if (problem) return { problem };
+    if (win) {
+      const take = Math.min(ROB_RULES.maxTake, Math.max(1, Math.floor(((v.bal || 0) * pct) / 100)), v.bal || 0, MAX_BALANCE - (r.bal || 0));
+      if (take <= 0) return { problem: { full: true } };
+      r.lastRob = t;
+      v.robSafeUntil = t + ROB_RULES.shieldMs;
+      change(v, -take, `Robbed by ${robberName}`, t);
+      change(r, take, `Robbed ${victimName}`, t);
+      return { win: true, amount: take, robberBal: r.bal, victimBal: v.bal };
+    }
+    const fine = Math.min(r.bal || 0, Math.max(ROB_RULES.minFine, Math.floor(((r.bal || 0) * ROB_RULES.finePct) / 100)), MAX_BALANCE - (v.bal || 0));
+    if (fine <= 0) return { problem: { full: true } };
+    r.lastRob = t;
+    change(r, -fine, `Rob fine paid to ${victimName}`, t);
+    change(v, fine, `Rob fine from ${robberName}`, t);
+    return { win: false, amount: fine, robberBal: r.bal, victimBal: v.bal };
+  });
+}
+
+function robDialog(ctx, p, victimName) {
+  const cur = currencyOf();
+  if (p.wait !== undefined) return ctx.warn('Lie low for a bit', `You robbed someone not long ago, so everyone is watching you. You can try again in **${waitText(p.wait)}**.`);
+  if (p.poor !== undefined) return ctx.warn(`Not enough ${cur.name} to rob`, `You need at least ${price(cur, ROB_RULES.robberMin)} to try, in case you get caught and have to pay a fine. You have ${price(cur, p.poor)}. Earn more with **/daily** or **/balance work**, then try again.`);
+  if (p.shield !== undefined) return ctx.info('They were just robbed', `**${victimName}** was robbed recently and is keeping a close eye on their wallet. Try again in **${waitText(p.shield)}**.`);
+  if (p.broke) return ctx.info('Their pockets are too light', `**${victimName}** has less than ${price(cur, ROB_RULES.victimMin)}, so there is nothing to take yet. Try someone else.`);
+  if (p.quiet) return ctx.info("They've been quiet", `**${victimName}** hasn't chatted in this server in the last 24 hours. You can only rob people who are active here, so try again after they chat.`);
+  return ctx.warn('Wallet limit reached', `A wallet is already at the limit, so no ${cur.name} can move. Nothing happened.`);
+}
+
+async function runRob(ctx, tokensIn) {
+  const { engine, serverId: sid } = ctx;
+  const cur = currencyOf();
+  if (!sid) return ctx.warn('Servers only', 'Robbing happens inside a server, so try it there.');
+  if (!robOn(engine, sid)) return ctx.info('Robbing is off here', `The admins switched **/rob** off in this server, so everyone's ${cur.name} are safe here.`);
+  const tokens = tokensIn ?? (ctx.argv?.length ? ctx.argv : tokenize(ctx.args));
+  const who = tokens.join(' ').trim();
+  if (!who) return ctx.warn('Rob who?', 'Mention someone, like `/rob @sam`.');
+  const target = await findMember(ctx, who, 'who to rob');
+  if (target.problem) return ctx.warn(...target.problem);
+  if (target.id === ctx.userId) return ctx.warn("You can't rob yourself", `Those ${cur.name} are already in your pocket.`);
+  if (isBotMember(engine, target.member, target.id)) return ctx.warn("Bots can't be robbed", 'Their pockets are full of code. Pick a person instead.');
+  const t = clock(engine);
+  const early = robBlock(walletFor(engine, ctx.userId), walletFor(engine, target.id), t);
+  if (early) return robDialog(ctx, early, target.name);
+  if (!chattedHere(engine, sid, target.id, t)) return robDialog(ctx, { quiet: true }, target.name);
+  const robberName = await displayName(engine, sid, ctx.userId);
+  const win = Math.random() < ROB_RULES.chance;
+  const pct = ROB_RULES.minPct + Math.min(ROB_RULES.maxPct - ROB_RULES.minPct, Math.floor(Math.random() * (ROB_RULES.maxPct - ROB_RULES.minPct + 1)));
+  const res = robWallets(engine, { robber: ctx.userId, victim: target.id, robberName, victimName: target.name, win, pct, t: clock(engine) });
+  if (res.problem) return robDialog(ctx, res.problem, target.name);
+  const again = `${robberName} can rob again in ${waitText(ROB_RULES.cooldownMs)}.`;
+  const embed = res.win
+    ? card({ title: '🦝 Clean getaway!', body: `**${robberName}** snuck off with ${money(cur, res.amount)} ${cur.emoji} from **${target.name}**!\n-# ${target.name} is safe from robbers for ${waitText(ROB_RULES.shieldMs)}. ${again}`, color: 'economy', footer: false })
+    : card({ title: '🚨 Caught red-handed!', body: `**${robberName}** got caught and paid **${target.name}** a **${fmt(res.amount)}** ${plural(1, cur.name)} fine ${cur.emoji}.\n-# ${again}`, color: 'economy', footer: false });
+  return ctx.reply({ content: `<@${target.id}>`, embeds: [embed] });
+}
+
+async function saveRob(ctx, word) {
+  const { engine, serverId: sid } = ctx;
+  const v = String(word ?? '').trim().toLowerCase();
+  const now = robOn(engine, sid);
+  if (!v) return ctx.info(`Robbing is ${now ? 'on' : 'off'} here`, `${now ? 'Members can try **/rob @sam** in this server.' : '**/rob** is switched off in this server.'} Change it with \`/economy rob ${now ? 'off' : 'on'}\`.`);
+  const on = ROB_ON_WORDS.includes(v) ? true : ROB_OFF_WORDS.includes(v) ? false : null;
+  if (on === null) return ctx.warn('On or off?', 'Try `/economy rob off` or `/economy rob on`.');
+  setRobOn(engine, sid, on);
+  await robLog(ctx, on);
+  return ctx.ok(on ? 'Robbing is on' : 'Robbing is off', on ? `Members can try **/rob @sam** in this server again. It only moves ${CURRENCY.name} between wallets.` : `Nobody can use **/rob** in this server now. Wallets stay as they are.`);
+}
+
+async function robLog(ctx, on) {
+  const actor = await displayName(ctx.engine, ctx.serverId, ctx.userId);
+  await modLog(ctx.engine, ctx.serverId, card({ title: '🦝 Robbing', body: `**${actor}** turned **/rob** ${on ? 'on' : 'off'} in this server.`, color: 'economy' }), null);
 }
 
 async function openBuy(ctx, itemId) {
@@ -1637,7 +1788,9 @@ async function settingsView(ctx) {
     { name: 'Streak rewards', value: streakText(streakTable(cfg)), inline: false },
     { name: 'Server events', value: limitsText(eventLimits(cfg)), inline: false },
   ];
+  const robbing = robOn(engine, sid);
   const body = `Wallets are shared across every server. Earn rates are set once for the whole bot, so only the bot owner can change them. Your shop stays yours.
+🦝 **Robbing here:** ${onOff(robbing)} · admins switch it with \`/economy rob ${robbing ? 'off' : 'on'}\` or on the dashboard. /rob only moves ${cur.name} between wallets.
 Typed settings: \`/economy give @sam 100\` · \`/economy take @sam 50\` · \`/economy reset @sam\` · \`/economy daily 150\` · \`/economy work 20 80\` · \`/economy allow @sam\` · \`/economy party 25 100 500 50\` · \`/economy earn 3 1 10 500\` · \`/economy streak 50 100 200\` · \`/economy events 2 48 30\` · \`/economy bank 100 10k 50k\``;
   const rate = [
     button('Daily amount', cid('dailyform'), 'secondary', '📅'),
@@ -2092,7 +2245,7 @@ async function runEvent(ctx) {
   return ctx.warn("I didn't get that", `I don't know **${plainName(clip(sub, 30))}**.${guess.length ? ` Did you mean ${guess.map((g) => `**${g}**`).join(', ')}?` : ''}\nTry \`/event\`, \`/event xp 48h\`, \`/event shards 24h\` or \`/event stop\`.`);
 }
 
-const ECON_SUBS = ['give', 'take', 'reset', 'daily', 'work', 'start', 'allow', 'deny', 'givers', 'settings', 'party', 'earn', 'streak', 'events', 'bank'];
+const ECON_SUBS = ['give', 'take', 'reset', 'daily', 'work', 'start', 'allow', 'deny', 'givers', 'settings', 'party', 'earn', 'streak', 'events', 'bank', 'rob'];
 
 const globalField = (field) => ({
   ...field,
@@ -2134,6 +2287,15 @@ const DASHBOARD = [
   globalField(boolField({ key: 'workEnabled', label: '/balance work enabled', help: `Lets people earn ${CURRENCY.name} once an hour with /balance work.` })),
   globalField(boolField({ key: 'begEnabled', label: '/beg enabled', help: `Lets people beg for a few ${CURRENCY.name}.` })),
   globalField(amountField('startBalance', 'Starting balance', `${CURRENCY.name} every new wallet starts with. Existing wallets do not change.`, 0, START_HELP)),
+  boolField({
+    key: 'robEnabled', label: '/rob enabled',
+    help: `Lets members try to rob each other's ${CURRENCY.name} in this server. It only moves ${CURRENCY.name} between wallets, it never makes new ones.`,
+    save: async (ctx, value) => {
+      const on = value !== false;
+      setRobOn(ctx.engine, ctx.serverId, on);
+      return { applied: { robEnabled: on } };
+    },
+  }),
   {
     key: 'bankBalance', label: 'Server bank', type: 'string', owner: true,
     help: `${CURRENCY.name} from this server's shop sales. Admins, and a bank manager role if one is set, pay members from it.`,
@@ -2181,6 +2343,7 @@ async function runEconomy(ctx) {
   if (sub === 'streak' || sub === 'streaks') return saveStreak(ctx, rest);
   if (sub === 'events' || sub === 'event') return saveLimits(ctx, rest);
   if (sub === 'bank' || sub === 'banks') return saveBankRules(ctx, rest);
+  if (['rob', 'robbing', 'robs'].includes(sub)) return saveRob(ctx, rest[0]);
   const guess = didYouMean(sub, ECON_SUBS);
   return ctx.warn("I didn't get that", `I don't know **${plainName(clip(sub, 30))}**.${guess.length ? ` Did you mean ${guess.map((g) => `**${g}**`).join(', ')}?` : ''}
 Try \`/economy\` on its own for the settings panel.`);
@@ -2219,6 +2382,7 @@ export const { setup, teardown, check } = defineApp({
     bankCut: BANK_DEFAULTS.cut,
     bankMaxPay: BANK_DEFAULTS.maxPay,
     bankDaily: BANK_DEFAULTS.daily,
+    robEnabled: true,
   },
 
   commands: {
@@ -2228,12 +2392,13 @@ export const { setup, teardown, check } = defineApp({
     shop: { description: 'The server shop: /shop, /shop buy Name, /shop bank. Admins: /shop add role @Supporter 500', run: runShop },
     economy: { description: 'Economy settings: /economy give @sam 100, take, reset @sam, daily 150, allow @sam', perm: 'admin', run: runEconomy },
     event: { description: 'Server events: /event, admins: /event xp 48h (Double XP), /event shards 24h, /event stop', run: runEvent },
+    rob: { description: "Try to rob someone's Shards: /rob @sam. 45% to take 5-20%, or get caught and pay a fine", run: (ctx) => runRob(ctx) },
   },
 
   components: {
     daily: { run: claimDaily },
     weekly: { run: claimWeekly },
-    earn: { run: async (ctx) => ctx.ephemeral(earnView(ctx.engine)) },
+    earn: { run: async (ctx) => ctx.ephemeral(earnView(ctx.engine, ctx.serverId)) },
     work: { run: doWork },
     beg: { run: doBeg },
     top: { run: async (ctx) => ctx.reply(await topView(ctx)) },
@@ -2367,9 +2532,10 @@ export const { setup, teardown, check } = defineApp({
 
   yap: [
     { words: ['daily'], run: runDaily },
-    { words: ['earn', 'income'], run: async (ctx) => ctx.reply(earnView(ctx.engine)) },
+    { words: ['earn', 'income'], run: async (ctx) => ctx.reply(earnView(ctx.engine, ctx.serverId)) },
     { words: ['event', 'events', 'boost'], run: (ctx) => runEvent(ctx) },
     { words: ['beg', 'plead'], run: doBeg },
+    { words: ['rob'], run: (ctx) => runRob(ctx, ctx.argv) },
     { words: ['balance', 'bal', 'wallet', 'coins', 'shards', 'money'], run: (ctx) => runBalance(ctx, ctx.argv) },
     { words: ['pay', 'work', 'richest'], run: (ctx) => runBalance(ctx, [ctx.word, ...ctx.argv]) },
     { words: ['bank', 'treasury'], run: (ctx) => runShopTokens(ctx, ['bank', ...ctx.argv]) },
@@ -2392,6 +2558,7 @@ export const { setup, teardown, check } = defineApp({
 
   events: {
     'xp:gained': onXp,
+    message: onChat,
   },
 
   services: (engine) => ({
@@ -2413,7 +2580,7 @@ export const { setup, teardown, check } = defineApp({
     seasonScore: (uid) => seasonScore(engine, 'shards', uid),
     partyRates: () => partyRates(cfgOf(engine)),
     activityPay: () => activityPay(cfgOf(engine)),
-    earnLines: () => earnLines(engine),
+    earnLines: (sid) => earnLines(engine, sid || null),
     eventMultiplier: (sid, kind) => eventMultiplier(engine, sid, kind),
     activeEvent: (sid) => {
       const ev = activeEvent(engine, sid);
@@ -2451,6 +2618,7 @@ export const { setup, teardown, check } = defineApp({
     `Server events: admins start a Double XP or Double ${CURRENCY.name} event with /event xp 48h or /event shards 24h. It only counts in that server, ends on its own and, by default, can run once every 30 days (the bot owner sets the limits).`,
     `YapOS Party pays ${CURRENCY.name} with no daily limit: ${PARTY_DEFAULTS.play} for every game with 2 or more signed-in players, ${PARTY_DEFAULTS.win} more for a win, ${Math.round((PARTY_DEFAULTS.win * PARTY_PLACE.second) / 100)} for 2nd and ${Math.round((PARTY_DEFAULTS.win * PARTY_PLACE.third) / 100)} for 3rd in scored games with ${PARTY_PLACE.min} or more players, a win streak bonus of +${PARTY_WIN_STREAK.step}% of a win for each win in a row after the first (up to +${PARTY_WIN_STREAK.max}%), ${PARTY_DEFAULTS.tournament} for a tournament win, ${PARTY_DEFAULTS.prediction} for a right prediction and ${PARTY_DAILY_PUZZLE} for each daily puzzle, plus a puzzle streak bonus (by default). Games played back to back faster than 30 seconds pay nothing extra, and banned players earn nothing.`,
     `More ways to earn: chatting pays ${PAY_DEFAULTS.chat} at most once a minute, voice with friends ${PAY_DEFAULTS.voice} a minute, each new level ${PAY_DEFAULTS.levelup} × the level, and /daily weekly ${PAY_DEFAULTS.weekly} every 7 days (by default). Clan members get +${Math.round(CLAN_PAY_BONUS * 100)}% on chat and voice pay. See it all with /balance earn or /daily earn.`,
+    `Robbing: /rob @sam has a ${Math.round(ROB_RULES.chance * 100)}% chance to take ${ROB_RULES.minPct} to ${ROB_RULES.maxPct}% of their ${CURRENCY.name} (up to ${fmt(ROB_RULES.maxTake)}). Get caught and you pay them a fine of ${ROB_RULES.finePct}% of yours (at least ${ROB_RULES.minFine}). You need ${ROB_RULES.robberMin} ${CURRENCY.name} to try and can rob once an hour. They need ${ROB_RULES.victimMin} ${CURRENCY.name} and must have chatted in this server in the last 24 hours. Someone who was just robbed is safe for ${ROB_RULES.shieldMs / HOUR} hours. Robbing only moves ${CURRENCY.name} between wallets, it never makes new ones. Admins can turn it off here with /economy rob off.`,
     'Bot owner: /economy earn 3 1 10 500 sets chat, voice, level-up and weekly pay, /economy earn chat 5 changes one, and /economy party 25 100 500 50 sets Party pay.',
     `Server bank: when someone buys from /shop, the price goes to this server's bank (all of it by default). Admins, and a bank manager role if set with /shop bank role @Treasurer, pay members from it with /shop bank pay @sam 200 reason. Payouts move ${CURRENCY.name}, they never make new ones.`,
     `Bank limits: by default each payout can be up to ${BANK_DEFAULTS.maxPay.toLocaleString('en-US')} and each person can pay out ${BANK_DEFAULTS.daily.toLocaleString('en-US')} a day. Payouts over 1,000 ask to confirm, and every payout goes to the mod log. Bot owner: /economy bank 100 10k 50k sets the share of each sale, the payout limit and the daily limit.`,
