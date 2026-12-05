@@ -865,19 +865,27 @@ function tooSlow(e) {
 
 const slowYapin = () => friendly("Yapin' is being slow right now, so your GIF didn't make it. Try again in a minute.", { title: "Yapin' is slow right now" });
 
+const TYPING_MS = 60000;
+
+function whileTyping(ctx, fn, opts = {}) {
+  return typeof ctx?.typing === 'function' ? ctx.typing(fn, opts) : fn();
+}
+
 async function work(ctx, kind, image, caption) {
   const { engine } = ctx;
   const st = stateOf(engine);
   let ok = false;
   try {
-    const data = await download(engine, attachmentUrl(image.path));
-    let gif;
-    try {
-      gif = await produce(engine, { kind, data, text: caption.text });
-    } catch (e) {
-      throw renderProblem(engine, e);
-    }
-    ok = await deliver(ctx, kind, gif, caption.trimmed ? `I trimmed your caption to ${MAX_CAPTION} characters.` : '');
+    ok = await whileTyping(ctx, async () => {
+      const data = await download(engine, attachmentUrl(image.path));
+      let gif;
+      try {
+        gif = await produce(engine, { kind, data, text: caption.text });
+      } catch (e) {
+        throw renderProblem(engine, e);
+      }
+      return deliver(ctx, kind, gif, caption.trimmed ? `I trimmed your caption to ${MAX_CAPTION} characters.` : '');
+    }, { maxMs: TYPING_MS });
   } catch (e) {
     if (e?.friendly) await tell(ctx, e);
     else if (tooSlow(e)) await tell(ctx, slowYapin());

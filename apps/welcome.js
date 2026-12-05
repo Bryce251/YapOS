@@ -18,6 +18,11 @@ const LATE_WAIT_MS = 5_000;
 const PLACEHOLDERS = ['user', 'username', 'server', 'count', 'count_ord'];
 const ISSUE_KEEP = 3;
 const NAME_MAX = 64;
+const INVITES_KEEP = 200;
+const INVITE_USER_MAX = 3;
+const INVITE_USER_WINDOW_MS = 600_000;
+const INVITE_OFF_TITLE = "Invite links aren't on here yet";
+const INVITE_OFF_BODY = "Yapin' is still testing invite links made by bots, so I can't make one on this server yet. You can still make one yourself from the server menu.";
 const STAFF_PERMS = ['administrator', 'manage_server', 'manage_roles', 'manage_channels', 'manage_messages', 'manage_webhooks', 'kick_members', 'ban_members', 'timeout_members', 'mention_everyone', 'move_members'];
 
 const DEFAULT_JOIN = "Welcome {user} to **{server}**! You're our {count_ord} member.";
@@ -102,7 +107,7 @@ const PRESETS = {
 const runtimes = new WeakMap();
 
 function runtime(engine) {
-  if (!runtimes.has(engine)) runtimes.set(engine, { bursts: new Map(), logged: new Map(), late: new Map() });
+  if (!runtimes.has(engine)) runtimes.set(engine, { bursts: new Map(), logged: new Map(), late: new Map(), inviteTimes: new Map() });
   return runtimes.get(engine);
 }
 
@@ -444,6 +449,7 @@ async function panelView(ctx, { note, extraRow } = {}) {
       button('Preview', cid('preview'), 'secondary', '👀'),
       button('Test', cid('test'), 'secondary', '🧪'),
       button('Refresh', cid('home'), 'secondary', '🔄'),
+      button('Invite link', cid('invite'), 'secondary', '🔗'),
     ),
   ];
   if (extraRow) components.push(extraRow);
@@ -482,6 +488,85 @@ async function openPanel(ctx) {
   const view = await panelView(ctx);
   if (ctx.kind === 'message') return ctx.reply(view);
   return ctx.ephemeral(view);
+}
+
+async function canInvite(ctx) {
+  if (await isAdmin(ctx).catch(() => false)) return 'admin';
+  return (await ctx.engine.perms.has(ctx.serverId, ctx.userId, 'create_invite').catch(() => false)) ? 'member' : false;
+}
+
+function memberInvitesLeft(engine, sid, uid, at = Date.now()) {
+  const { inviteTimes } = runtime(engine);
+  const key = `${sid}:${uid}`;
+  const times = (inviteTimes.get(key) || []).filter((t) => at - t < INVITE_USER_WINDOW_MS);
+  if (times.length) inviteTimes.set(key, times);
+  else inviteTimes.delete(key);
+  return INVITE_USER_MAX - times.length;
+}
+
+function noteMemberInvite(engine, sid, uid, at = Date.now()) {
+  const { inviteTimes } = runtime(engine);
+  const key = `${sid}:${uid}`;
+  inviteTimes.set(key, [...(inviteTimes.get(key) || []), at]);
+  while (inviteTimes.size > 5000) inviteTimes.delete(inviteTimes.keys().next().value);
+}
+
+function rememberInvite(engine, sid, code, by) {
+  engine.store.update(ID, sid, (s) => {
+    const list = Object.entries({ ...(s.invites || {}), [code]: { by, at: Date.now() } }).sort((a, b) => (a[1].at || 0) - (b[1].at || 0));
+    s.invites = Object.fromEntries(list.slice(-INVITES_KEEP));
+    return s;
+  }, {});
+}
+
+function forgetInvite(engine, sid, code) {
+  engine.store.update(ID, sid, (s) => {
+    if (s.invites && Object.hasOwn(s.invites, code)) delete s.invites[code];
+    return s;
+  }, {});
+}
+
+function inviteMaker(engine, sid, code) {
+  if (!sid || !code) return null;
+  const invites = engine.store.get(ID, sid, {})?.invites || {};
+  return Object.hasOwn(invites, String(code)) ? invites[String(code)]?.by ?? null : null;
+}
+
+async function makeInvite(ctx) {
+  if (!ctx.serverId) return ctx.warn('Servers only', 'Invite links are made in a server. Run **/welcome invite** there.');
+  const allowed = await canInvite(ctx);
+  if (!allowed) return ctx.ephemeral({ embeds: [dialog.denied(null, { title: 'Needs Create Invite', body: 'Only people who can create invites can use this.' })] });
+  if (allowed === 'member' && memberInvitesLeft(ctx.engine, ctx.serverId, ctx.userId) <= 0) {
+    return ctx.warn('Slow down', `You can make ${INVITE_USER_MAX} invite links every ${INVITE_USER_WINDOW_MS / 60_000} minutes. Try again in a few minutes.`);
+  }
+  const api = ctx.engine.yapin;
+  const r = typeof api?.createInvite === 'function' ? await Promise.resolve().then(() => api.createInvite(ctx.serverId)).catch(() => null) : { ok: false, reason: 'off' };
+  if (!r?.ok) {
+    if (r?.reason === 'off') return ctx.warn(INVITE_OFF_TITLE, INVITE_OFF_BODY);
+    return ctx.warn(r?.title || "I couldn't make an invite link", r?.body || 'Something went wrong on my side. Try again in a minute.');
+  }
+  const code = String(r.invite?.code || '');
+  if (!code) return ctx.warn("I couldn't make an invite link", "Yapin' didn't send a link back. Try again in a minute.");
+  rememberInvite(ctx.engine, ctx.serverId, code, ctx.userId);
+  if (allowed === 'member') noteMemberInvite(ctx.engine, ctx.serverId, ctx.userId);
+  const url = r.invite?.url || `https://www.yapin.gg/invite/${code}`;
+  return ctx.ok('Invite link ready', `${url}\nAnyone with this link can join. It doesn't run out.`, { components: [row(button('Delete this link', cid('invdel', code), 'danger', '🗑️'))] });
+}
+
+async function deleteInvite(ctx) {
+  const code = String(ctx.argv[0] || '');
+  if (!ctx.serverId || !code) return ctx.warn('Old button', 'Run **/welcome invite** again.');
+  const maker = inviteMaker(ctx.engine, ctx.serverId, code);
+  if (maker !== ctx.userId && !(await isAdmin(ctx).catch(() => false))) return ctx.warn('Not your link', 'Only the person who made it or an admin can delete it.');
+  const api = ctx.engine.yapin;
+  const r = typeof api?.deleteInvite === 'function' ? await Promise.resolve().then(() => api.deleteInvite(ctx.serverId, code)).catch(() => null) : { ok: false, reason: 'off' };
+  if (!r?.ok) {
+    if (r?.reason === 'missing') forgetInvite(ctx.engine, ctx.serverId, code);
+    if (r?.reason === 'off') return ctx.warn(INVITE_OFF_TITLE, INVITE_OFF_BODY);
+    return ctx.warn(r?.title || "I couldn't delete that link", r?.body || 'Something went wrong on my side. Try again in a minute.');
+  }
+  forgetInvite(ctx.engine, ctx.serverId, code);
+  return ctx.update({ embeds: [dialog.ok('Link deleted', `The invite \`${code}\` doesn't work anymore.`)], components: [] });
 }
 
 async function channelPicker(ctx, which) {
@@ -672,6 +757,7 @@ const SUBS = {
   edit: ['edit', 'form', 'messages'],
   preview: ['preview', 'show', 'look', 'see'],
   test: ['test', 'try'],
+  invite: ['invite', 'invites', 'link'],
 };
 const ALIASES = Object.entries(SUBS).flatMap(([k, ws]) => ws.map((w) => [w, k]));
 
@@ -782,6 +868,7 @@ async function runArgs(ctx, tokens, raw) {
   if (looksLikeChannel(first)) { await ctx.require('admin'); return typedChannel(ctx, 'join', tokens); }
   const { sub, guess } = subOf(first);
   if (sub === 'preview') return ctx.ephemeral(await previewView(ctx));
+  if (sub === 'invite') return makeInvite(ctx);
   await ctx.require('admin');
   const bool = parseBool(rest[0]);
   const restText = () => (typeof raw === 'string' ? skipTokens(raw, 1) : tokens.slice(1).join(' '));
@@ -990,6 +1077,8 @@ export const { setup, teardown, check } = defineApp({
       },
     },
     test: adminOnly(testJoin),
+    invite: { run: (ctx) => makeInvite(ctx) },
+    invdel: { run: (ctx) => deleteInvite(ctx) },
   },
 
   events: {
@@ -1001,6 +1090,7 @@ export const { setup, teardown, check } = defineApp({
     { words: ['welcome', 'greet'], run: (ctx) => runArgs(ctx, ctx.argv, ctx.args) },
     { words: ['goodbye'], run: (ctx) => (ctx.argv.length ? runArgs(ctx, ['leave', ...ctx.argv], `leave ${ctx.args}`) : runArgs(ctx, ['preview'])) },
     { words: ['autorole'], run: (ctx) => runArgs(ctx, ['autorole', ...ctx.argv]) },
+    { words: ['invite'], run: (ctx) => makeInvite(ctx) },
   ],
 
   panel: openPanel,
@@ -1012,6 +1102,7 @@ export const { setup, teardown, check } = defineApp({
     flushLate: (sid) => flushLate(engine, sid),
     checkImage,
     pending: (sid) => runtime(engine).bursts.get(sid)?.total || 0,
+    inviteMaker: (sid, code) => inviteMaker(engine, sid, code),
   }),
 
   presets: PRESETS,
@@ -1030,6 +1121,7 @@ export const { setup, teardown, check } = defineApp({
     '`/welcome text Welcome {user}!` changes the join message. Words: {user} {username} {server} {count} {count_ord}.',
     '`/welcome autorole add @Member` gives up to 5 starter roles. `/welcome preview` shows how it looks.',
     'During a raid (more than 10 joins in 30 seconds) I post one combined welcome instead of many.',
+    "`/welcome invite` (or the Invite link button) makes a permanent invite link, with a button to delete it again. It needs Create Invite, and Yapin' is still testing it.",
   ],
 
   dispose(engine) {

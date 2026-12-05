@@ -20,6 +20,10 @@ export const CAPS = {
   reaction_clear: 'Clearing reactions',
   member_counts: 'Live member counts',
   permissions: 'Permission checks',
+  typing: 'Typing indicator',
+  member_search: 'Member search',
+  audit_log: 'Audit log',
+  invite_create: 'Making invite links',
 };
 
 export function createCaps({ settings, log, retryMs = 6 * 3600_000, now = () => Date.now() }) {

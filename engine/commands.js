@@ -13,7 +13,7 @@ const reasonOpt = (description = 'Why (shows in the mod log)') => opt('reason', 
 export const DEFAULT_COMMAND_OPTIONS = {
   mod: [
     opt('action', 'string', 'What to do, like timeout, ban, warn, note, user, purge', {
-      choices: ['timeout', 'untimeout', 'kick', 'ban', 'unban', 'warn', 'warnings', 'case', 'cases', 'purge', 'slowmode', 'lock', 'unlock', 'note', 'notes', 'unnote', 'user', 'log', 'settings', 'modrole', 'adminrole'],
+      choices: ['timeout', 'untimeout', 'kick', 'ban', 'unban', 'warn', 'warnings', 'case', 'cases', 'purge', 'slowmode', 'lock', 'unlock', 'note', 'notes', 'unnote', 'user', 'log', 'alerts', 'settings', 'modrole', 'adminrole'],
     }),
     userOpt('Who it is about'),
     opt('details', 'string', 'Length, amount or reason, like 10m spamming'),
@@ -87,11 +87,16 @@ export function isRefusal(e) {
   return (s === 403 || s === 404) && /isn't on|is not on|not on for|feature_off|option/i.test(String(e?.message || ''));
 }
 
+export function putRefused(e) {
+  const s = Number(e?.status);
+  return s >= 400 && s < 500 && s !== 401 && s !== 429;
+}
+
 export function createCommandOptions(engine) {
   const declared = new Map();
   const { bot, caps, log } = engine;
   let orig = null;
-  const stats = { sent: 0, refused: 0, lastError: null };
+  const stats = { sent: 0, refused: 0, bare: 0, lastError: null };
 
   function optionsFor(name) {
     const n = String(name || '').toLowerCase();
@@ -118,22 +123,35 @@ export function createCommandOptions(engine) {
     return any ? out : null;
   }
 
+  async function plainPut(method, path, body, opts) {
+    try {
+      return await orig(method, path, body, opts);
+    } catch (e) {
+      if (!putRefused(e)) throw e;
+      stats.bare++;
+      stats.lastError = String(e?.message || e?.status || 'refused');
+      log?.info?.('the command list was refused, so commands are registered with just their names and descriptions');
+      const bare = body.commands.map((c) => ({ name: c?.name, description: c?.description ?? '' }));
+      return orig(method, path, { ...body, commands: bare }, opts);
+    }
+  }
+
   async function api(method, path, body, opts) {
-    if (method !== 'PUT' || path !== '/commands' || !body || !Array.isArray(body.commands) || caps.state(null, CAP) === false) return orig(method, path, body, opts);
-    const commands = withOptions(body.commands);
-    if (!commands) return orig(method, path, body, opts);
+    if (method !== 'PUT' || path !== '/commands' || !body || !Array.isArray(body.commands)) return orig(method, path, body, opts);
+    const commands = caps.state(null, CAP) === false ? null : withOptions(body.commands);
+    if (!commands) return plainPut(method, path, body, opts);
     try {
       const out = await orig(method, path, { ...body, commands }, opts);
       stats.sent++;
       if (caps.state(null, CAP) !== true) caps.mark(null, CAP, true);
       return out;
     } catch (e) {
-      if (!isRefusal(e)) throw e;
+      if (!isRefusal(e) && !putRefused(e)) throw e;
       stats.refused++;
       stats.lastError = String(e?.message || e?.status || 'refused');
       caps.mark(null, CAP, false, e?.message);
       log?.info?.('command hints were refused, so commands are registered without them');
-      return orig(method, path, body, opts);
+      return plainPut(method, path, body, opts);
     }
   }
 

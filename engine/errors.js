@@ -54,7 +54,10 @@ export function explain(err, ctx = {}) {
 }
 
 export function looksLikeFeatureOff(err) {
+  if (err?.code === 'feature_off') return true;
   const s = err?.status;
   const raw = String(err?.message || '');
   return (s === 400 || s === 403 || s === 404) && /test|flag|not (yet )?(available|enabled|supported)|unknown (component )?type|feature|isn['’]t on|is not on|not on for this server/i.test(raw);
 }
+
+export const isMissingPermission = (e) => e?.code === 'missing_permission' || (e?.status === 403 && !looksLikeFeatureOff(e));

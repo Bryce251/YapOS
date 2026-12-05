@@ -870,6 +870,14 @@ function closeSummary(t, { by, reason, count, notes }) {
   return card({ title: `${ICONS.lock} Ticket #${pad(t.number)} closed`, fields, color: 'tickets' });
 }
 
+const TYPING_MS = 30000;
+
+function whileTyping(engine, sid, channelId, fn) {
+  const typing = engine.typing;
+  if (!channelId || typeof typing?.during !== 'function') return fn();
+  return typing.during(channelId, fn, { serverId: sid, maxMs: TYPING_MS });
+}
+
 async function closeTicket(engine, sid, t, { by = null, reason = '' } = {}) {
   const fresh = getTicket(engine, sid, t.number);
   if (!fresh || fresh.status !== 'open') return { already: true };
@@ -881,7 +889,7 @@ async function closeTicket(engine, sid, t, { by = null, reason = '' } = {}) {
   let transcript = null;
   if (channel) {
     try {
-      transcript = await buildTranscript(engine, sid, fresh, { closedBy: by, reason });
+      transcript = await whileTyping(engine, sid, t.channelId, () => buildTranscript(engine, sid, fresh, { closedBy: by, reason }));
     } catch (e) {
       engine.log.warn(`[tickets] transcript for #${pad(t.number)} failed: ${e?.message}`);
       notes.push("I couldn't read the channel history, so there is no transcript.");
@@ -1467,8 +1475,10 @@ async function postTranscriptHere(ctx, t) {
   transcripts.set(tkey, now);
   await ctx.ephemeral({ embeds: [card({ title: '📄 Making the transcript…', body: 'It will show up in this channel.', color: 'tickets' })] });
   try {
-    const transcript = await buildTranscript(ctx.engine, ctx.serverId, t);
-    const how = await sendTranscript(ctx.engine, ctx.serverId, t.channelId, t, transcript, { maxChunks: PREVIEW_CHUNKS, priority: 'normal' });
+    const how = await whileTyping(ctx.engine, ctx.serverId, t.channelId, async () => {
+      const transcript = await buildTranscript(ctx.engine, ctx.serverId, t);
+      return sendTranscript(ctx.engine, ctx.serverId, t.channelId, t, transcript, { maxChunks: PREVIEW_CHUNKS, priority: 'normal' });
+    });
     if (how === 'text') await ctx.send(t.channelId, '-# Sending files is not switched on for me here, so this is the text version. The full transcript goes to the log channel when the ticket closes.', { priority: 'low' });
     return null;
   } catch (e) {

@@ -4,10 +4,15 @@ import { MAX_TRIES } from '../engine/scheduler.js';
 import { customId } from '../engine/router.js';
 import { tokenize, parseDuration, takeDuration, formatDuration, didYouMean, fuzzyFind, normalizeName, userId, clip } from '../engine/parse.js';
 import { friendly, permName, explain, looksLikeFeatureOff } from '../engine/errors.js';
-import { accept, reject, isBlank, channelById } from '../engine/dashboard.js';
+import { accept, reject, isBlank, channelById, idList, roleById } from '../engine/dashboard.js';
 import { parseBool } from '../engine/parse.js';
 import { messageLink } from '../engine/links.js';
 import { createMessageCache, authorOf } from '../engine/message-cache.js';
+import { eventTime } from '../engine/freshness.js';
+import {
+  NUKE, LATE_SKIP_MS, WHO_PER_FLUSH, MAX_LAST_KNOWN, createAlertTracker, createLogQueue, serverLogEmbeds, alertEmbed, alertContent,
+  memberUpdateShape, roleShape, banShape, channelShape, diffRoles, isEveryoneRole as everyoneShape, parseAlertArgs, checkCount, checkMinutes,
+} from '../engine/server-watch.js';
 
 const ID = 'mod';
 const cid = (action, ...args) => customId(ID, action, ...args);
@@ -79,6 +84,7 @@ const SUB_ALIASES = {
   history: 'cases', purge: 'purge', clear: 'purge', slowmode: 'slowmode', slow: 'slowmode', lock: 'lock',
   unlock: 'unlock', settings: 'settings', config: 'settings', panel: 'panel', home: 'panel',
   log: 'log', logs: 'log', modlog: 'log', logchannel: 'log',
+  alerts: 'alerts', alert: 'alerts', nuke: 'alerts', antinuke: 'alerts',
   note: 'note', unnote: 'unnote', notes: 'notes',
   user: 'user', lookup: 'user', whois: 'user', userinfo: 'user', member: 'user',
   modrole: 'modrole', modroles: 'modrole', staff: 'modrole',
@@ -744,7 +750,11 @@ async function takeTarget(ctx, tokens) {
   const first = tokens[0];
   if (!first) return { user: null, rest: [] };
   const user = await ctx.findUser(first);
-  if (!user) throw friendly(`I couldn't find **${clip(first, 40)}** here. Mention them, like @sam, or use their user id.`, { title: 'Who do you mean?' });
+  if (!user) {
+    const close = typeof ctx.userSuggestions === 'function' ? await ctx.userSuggestions(first).catch(() => []) : [];
+    const guess = close.length ? `\nDid you mean ${close.map((n) => `**${clip(noPing(n), 40)}**`).join(', ')}?` : '';
+    throw friendly(`I couldn't find **${clip(first, 40)}** here. Mention them, like @sam, or use their user id.${guess}`, { title: 'Who do you mean?' });
+  }
   return { user, rest: tokens.slice(1) };
 }
 
@@ -1527,9 +1537,13 @@ async function lookupView(ctx, user) {
     if (Number.isFinite(joined)) fields.push({ name: 'Joined', value: `${dayText(joined)} (${roughSpan(Math.max(0, now - joined))} ago)`, inline: true });
     fields.push({ name: 'Roles', value: await topRoles(ctx, member), inline: false });
     if (member.invite_code || member.inviter_id) {
-      const inviter = member.inviter_id ? await nameFor(engine, serverId, member.inviter_id) : null;
       const code = member.invite_code ? `\`${clip(member.invite_code, 40)}\`` : 'an invite';
-      fields.push({ name: 'Joined with', value: `${code}${inviter ? ` from ${inviter}` : ''}`, inline: true });
+      const maker = member.invite_code && member.inviter_id && member.inviter_id === engine.bot.me?.id ? inviteMakerOf(engine, serverId, member.invite_code) : null;
+      if (maker) fields.push({ name: 'Joined with', value: `${code} from <@${maker}> (a link made with YapOS)`, inline: true });
+      else {
+        const inviter = member.inviter_id ? await nameFor(engine, serverId, member.inviter_id) : null;
+        fields.push({ name: 'Joined with', value: `${code}${inviter ? ` from ${inviter}` : ''}`, inline: true });
+      }
     }
     const t = timeoutEnd(member, now);
     fields.push({ name: 'Timeout', value: t ? (t.at ? `Until ${untilText(t.at, now)} (${longDuration(t.at - now)} left)` : 'Timed out right now') : 'None', inline: true });
@@ -1885,6 +1899,11 @@ function msgOnServerGone(ctx, ev) {
   s.pending.delete(sid);
 }
 
+function onServerGone(ctx, ev) {
+  msgOnServerGone(ctx, ev);
+  forgetWatch(ctx.engine, ev?.server_id);
+}
+
 function keptLine(k) {
   const files = k.files?.length ? ` 📎 ${k.files.join(', ')}` : '';
   return `**${clip(noPing(k.authorName || 'someone'), 32)}**: ${clip(noPing(k.content || '').replace(/\s+/g, ' ').trim() || '*no text*', 120)}${noPing(files)}`;
@@ -2014,14 +2033,18 @@ async function runLogChannel(ctx, tokens) {
   const first = (tokens[0] || '').toLowerCase();
   const current = ctx.core().logChannel;
   if (!first) {
-    return ctx.info('Mod log channel', `${current ? `Mod actions are logged in <#${current}>.` : 'No log channel yet.'}\nSet one with \`/mod log #mod-log\`, or turn it off with \`/mod log off\`.\n\n**Message logs**\n${msgStatusText(ctx.engine, ctx.serverId)}\nTurn them on with \`/mod log messages on\` (or \`edits on\`, \`deletes on\`).`);
+    return ctx.info('Mod log channel', `${current ? `Mod actions are logged in <#${current}>.` : 'No log channel yet.'}\nSet one with \`/mod log #mod-log\`, or turn it off with \`/mod log off\`.\n\n**Message logs**\n${msgStatusText(ctx.engine, ctx.serverId)}\nTurn them on with \`/mod log messages on\` (or \`edits on\`, \`deletes on\`).\n\n**Server log**\n${serverLogStatus(watchConfig(ctx.engine, ctx.serverId))}\nChange it with \`/mod log bans on\`, \`/mod log server on\` or \`/mod log members on\`.`);
   }
   if (MSG_KINDS[first] && (tokens.length === 1 || parseBool(tokens[1]) !== null)) {
     return runMessageLogs(ctx, MSG_KINDS[first], tokens.length === 1 ? null : parseBool(tokens[1]));
   }
+  if (SERVER_LOG_KINDS[first] && (tokens.length === 1 || parseBool(tokens[1]) !== null)) {
+    return runServerLog(ctx, SERVER_LOG_KINDS[first], tokens.length === 1 ? null : parseBool(tokens[1]));
+  }
   if (LOG_OFF.test(first)) {
     ctx.engine.settings.patchCore(ctx.serverId, { logChannel: null });
     msgState(ctx.engine).cache.clearServer(ctx.serverId);
+    forgetWatch(ctx.engine, ctx.serverId);
     return ctx.ok('Log channel cleared', 'Mod actions are no longer logged anywhere.');
   }
   const ch = await ctx.findChannel(tokens.join(' '), 'text');
@@ -2065,20 +2088,468 @@ async function runStaffRoles(ctx, sub, tokens) {
   return ctx.ok(`${kind.label[0].toUpperCase()}${kind.label.slice(1)} added`, `People with **${role.name}** now count as YapOS ${kind.label === 'mod role' ? 'moderators' : 'admins'} here.`);
 }
 
-function settingsView(ctx) {
+const SERVER_LOG_KINDS = { bans: 'logBans', ban: 'logBans', server: 'logServer', members: 'logMembers', member: 'logMembers' };
+const SERVER_LOG_TEXT = {
+  logBans: { label: 'Hand ban logs', on: 'Bans and unbans done by hand (not with YapOS) are logged.', off: 'Bans and unbans done by hand are not logged.' },
+  logServer: { label: 'Role and channel logs', on: 'New, changed and deleted roles and channels are logged.', off: 'Role and channel changes are not logged.' },
+  logMembers: { label: 'Member role logs', on: 'Member role and nickname changes are logged.', off: 'Member role and nickname changes are not logged.' },
+};
+const ALERT_USAGE = 'Change it with `/mod alerts on`, `/mod alerts off`, `/mod alerts 5 3m` (5 deletions or bans within 3 minutes), `/mod alerts ping @Admins` or `/mod alerts ping off`.';
+const ALERT_ERRORS = {
+  ping: 'Say which roles to ping, like `/mod alerts ping @Admins`, or `/mod alerts ping off`.',
+  count: `The count is a whole number from ${NUKE.countMin} to ${NUKE.countMax}, like \`/mod alerts 5 3m\`.`,
+  minutes: `The time is ${NUKE.minutesMin} to ${NUKE.minutesMax} minutes, like \`/mod alerts 5 3m\`. A bare number means minutes.`,
+  usage: 'Try `/mod alerts 5 3m`, `/mod alerts on`, `/mod alerts off` or `/mod alerts ping @Admins`.',
+};
+const PING_OFF = /^(off|none|clear|remove|nobody|no|stop)$/i;
+
+const watchStates = new WeakMap();
+
+function watchState(engine) {
+  let s = watchStates.get(engine);
+  if (!s) {
+    s = { lastKnown: new Map(), chains: new Map(), tracker: createAlertTracker({ now: () => nowMs(engine) }), queue: null };
+    s.queue = createLogQueue({
+      onDue: (sid) => { flushServerLog(engine, sid).catch((e) => engine.log.debug('server log flush failed', e?.message)); },
+    });
+    watchStates.set(engine, s);
+  }
+  return s;
+}
+
+function forgetWatch(engine, sid, { members = true } = {}) {
+  const s = watchStates.get(engine);
+  if (!s || !sid) return;
+  s.queue.clear(sid);
+  s.tracker.clearServer(sid);
+  if (members) for (const k of [...s.lastKnown.keys()]) if (k.startsWith(`${sid}:`)) s.lastKnown.delete(k);
+}
+
+function watchConfig(engine, sid) {
+  const cfg = engine.settings.appConfig(sid, ID);
+  const ping = Array.isArray(cfg.nukePing) ? cfg.nukePing.filter((x) => typeof x === 'string' && x).slice(0, NUKE.pingMax) : [];
+  return {
+    bans: cfg.logBans !== false,
+    server: cfg.logServer !== false,
+    members: cfg.logMembers === true,
+    nuke: cfg.nukeAlert !== false,
+    nukeCount: checkCount(cfg.nukeCount) ?? NUKE.count,
+    nukeMinutes: checkMinutes(cfg.nukeMinutes) ?? NUKE.minutes,
+    nukePing: ping,
+    channel: engine.settings.core(sid).logChannel || null,
+  };
+}
+
+const onOffText = (v) => (v ? '🟢 On' : '⚪ Off');
+
+function serverLogStatus(cfg) {
+  return `Hand bans: ${onOffText(cfg.bans)} · Roles & channels: ${onOffText(cfg.server)} · Member roles: ${onOffText(cfg.members)}`;
+}
+
+function alertStatus(cfg) {
+  if (!cfg.nuke) return '⚪ Off. I never punish anyone by myself; turn it on with `/mod alerts on`.';
+  const lines = [`🟢 On: one alert when one person makes **${cfg.nukeCount}** channel or role deletions or bans within **${cfg.nukeMinutes} minute${cfg.nukeMinutes === 1 ? '' : 's'}**.`];
+  lines.push(`Pings: ${cfg.nukePing.length ? cfg.nukePing.map((r) => `<@&${r}>`).join(' ') : 'nobody'}`);
+  if (!cfg.channel) lines.push('Pick a log channel first with `/mod log #mod-log`.');
+  return lines.join('\n');
+}
+
+const watchKindOn = (cfg, kind) => (kind === 'ban' || kind === 'unban' ? cfg.bans : /^(role|channel)_/.test(kind) ? cfg.server : cfg.members);
+
+const whenOf = (ev) => (ev?.object === 'channel' || ev?.object === 'thread' || /^(channel|thread|category)_/.test(String(ev?.event || '')) ? null : eventTime(ev));
+
+function tooLate(ev) {
+  if (!ev?.yaposLate) return false;
+  const t = whenOf(ev);
+  return t === null || Date.now() - t > LATE_SKIP_MS;
+}
+
+const eventAt = (ev) => whenOf(ev) ?? Date.now();
+
+function selfDid(engine, sid, kind, opts) {
+  try {
+    return !!engine.selfActions?.recent?.(sid, kind, opts);
+  } catch {
+    return false;
+  }
+}
+
+function selfItem(engine, sid, item) {
+  switch (item.kind) {
+    case 'ban':
+    case 'unban':
+      return selfDid(engine, sid, item.kind, { targetId: item.userId });
+    case 'role_create':
+    case 'role_update':
+    case 'role_delete':
+      if (selfDid(engine, sid, item.kind, { targetId: item.roleId }) || selfDid(engine, sid, item.kind, { roleId: item.roleId })) return true;
+      return item.kind === 'role_update' && !!item.everyone && (selfDid(engine, sid, 'role_update', { targetId: 'everyone' }) || selfDid(engine, sid, 'role_update', { roleId: 'everyone' }));
+    case 'channel_create':
+    case 'channel_delete':
+      return selfDid(engine, sid, item.kind, { targetId: item.channelId });
+    case 'member_roles':
+      return item.added.every((rid) => selfDid(engine, sid, 'role_add', { targetId: item.userId, roleId: rid }))
+        && item.removed.every((rid) => selfDid(engine, sid, 'role_remove', { targetId: item.userId, roleId: rid }));
+    case 'nick':
+      return selfDid(engine, sid, 'nick', { targetId: item.userId });
+    case 'member':
+      return ['role_add', 'role_remove', 'nick'].some((k) => selfDid(engine, sid, k, { targetId: item.userId }));
+    default:
+      return false;
+  }
+}
+
+function whoArgs(item) {
+  switch (item.kind) {
+    case 'ban':
+    case 'unban':
+      return [item.kind, { targetId: item.userId }];
+    case 'role_create':
+    case 'role_update':
+    case 'role_delete':
+      return [item.kind, { targetId: item.roleId }];
+    case 'channel_create':
+    case 'channel_delete':
+      return [item.kind, { targetId: item.channelId }];
+    case 'member_roles':
+      return item.added.length ? ['role_add', { targetId: item.userId, roleId: item.added[0] }] : ['role_remove', { targetId: item.userId, roleId: item.removed[0] }];
+    case 'nick':
+      return ['nick', { targetId: item.userId }];
+    default:
+      return ['role_add', { targetId: item.userId }];
+  }
+}
+
+async function whoDid(engine, sid, kind, opts) {
+  const none = { known: false, actorId: null, byYapos: false, entry: null };
+  if (typeof engine.audit?.who !== 'function') return none;
+  try {
+    return (await engine.audit.who(sid, kind, opts)) || none;
+  } catch (e) {
+    engine.log.debug('audit lookup failed', e?.message);
+    return none;
+  }
+}
+
+const doneByYapos = (engine, w) => !!w?.known && (w.byYapos === true || (!!w.actorId && w.actorId === engine.bot.me?.id));
+
+function queueWatch(engine, sid, item) {
+  watchState(engine).queue.push(sid, item);
+}
+
+async function flushServerLog(engine, sid) {
+  const s = watchState(engine);
+  const batch = s.queue.take(sid);
+  if (!batch || !batch.items.length) return null;
+  const cfg = watchConfig(engine, sid);
+  if (!cfg.channel || !engine.settings.isEnabled(sid, ID)) return null;
+  const items = batch.items.filter((it) => watchKindOn(cfg, it.kind) && !selfItem(engine, sid, it));
+  const shown = [];
+  let asked = 0;
+  for (const it of items) {
+    if (asked < WHO_PER_FLUSH) {
+      asked++;
+      const [kind, opts] = whoArgs(it);
+      const w = await whoDid(engine, sid, kind, { ...opts, at: it.at });
+      if (doneByYapos(engine, w)) continue;
+      if (w.known && w.actorId) it.actorId = w.actorId;
+    }
+    shown.push(it);
+  }
+  if (!shown.length) return null;
+  let names = new Map();
+  if (shown.some((it) => it.kind === 'member_roles' || it.kind === 'member')) {
+    const roles = await engine.perms.roles(sid).catch(() => []);
+    names = new Map((roles || []).map((r) => [r.id, r.name]));
+  }
+  const embeds = serverLogEmbeds(shown, batch.dropped, { roleName: (id) => names.get(id) });
+  s.queue.flushed(sid);
+  return engine.budget.send({ serverId: sid, channelId: cfg.channel, opts: { embeds }, priority: 'low' }).catch((e) => {
+    engine.log.debug('server log failed', e?.message);
+    return null;
+  });
+}
+
+function countDeletion(engine, sid, kind, { targetId, ev }) {
+  if (!sid || !targetId || ev?.yaposLate) return null;
+  const wc = watchConfig(engine, sid);
+  if (!wc.nuke || !wc.channel) return null;
+  const selfKind = kind === 'ban_add' ? 'ban' : kind;
+  if (selfDid(engine, sid, selfKind, { targetId }) || (kind === 'role_delete' && selfDid(engine, sid, kind, { roleId: targetId }))) return null;
+  const at = eventAt(ev);
+  const s = watchState(engine);
+  const prev = s.chains.get(sid) || Promise.resolve();
+  const next = prev.then(() => trackDeletion(engine, sid, kind, { targetId, at })).catch((e) => engine.log.debug('deletion alert failed', e?.message));
+  s.chains.set(sid, next);
+  next.then(() => { if (s.chains.get(sid) === next) s.chains.delete(sid); });
+  return next;
+}
+
+async function trackDeletion(engine, sid, kind, { targetId, at }) {
+  const w = await whoDid(engine, sid, kind === 'ban_add' ? 'ban' : kind, { targetId, at });
+  if (doneByYapos(engine, w)) return;
+  const cfg = watchConfig(engine, sid);
+  if (!cfg.nuke) return;
+  const actorId = w.known && w.actorId ? w.actorId : null;
+  const r = watchState(engine).tracker.hit(`${sid}:${actorId || 'unknown'}`, kind, { minutes: cfg.nukeMinutes });
+  if (!r) return;
+  const t = r.tracker;
+  const embed = alertEmbed({ actorId, counts: r.counts, minutes: cfg.nukeMinutes });
+  if (t.alert?.messageId) {
+    engine.budget.edit({ channelId: t.alert.channelId, messageId: t.alert.messageId, opts: { embeds: [embed] } }).catch((e) => engine.log.debug('deletion alert edit failed', e?.message));
+    return;
+  }
+  if (r.total < cfg.nukeCount || !cfg.channel || !engine.settings.isEnabled(sid, ID)) return;
+  const sent = await engine.budget.send({ serverId: sid, channelId: cfg.channel, content: alertContent(cfg.nukePing), opts: { embeds: [embed] }, priority: 'high' }).catch((e) => {
+    engine.log.debug('deletion alert failed', e?.message);
+    return null;
+  });
+  t.alert = sent?.id ? { channelId: sent.channel_id || cfg.channel, messageId: sent.id } : null;
+}
+
+function onBanEvent(ctx, ev, lifted) {
+  const { engine } = ctx;
+  const b = banShape(ev);
+  const sid = b.serverId;
+  if (!sid || !b.userId) return;
+  forgetBans(engine, sid);
+  const kind = lifted ? 'unban' : 'ban';
+  const mine = selfDid(engine, sid, kind, { targetId: b.userId });
+  if (lifted && !mine) cancelUnban(engine, sid, b.userId);
+  if (!lifted) countDeletion(engine, sid, 'ban_add', { targetId: b.userId, ev });
+  if (mine || b.userId === engine.bot.me?.id || tooLate(ev)) return;
+  const cfg = watchConfig(engine, sid);
+  if (!cfg.bans || !cfg.channel) return;
+  queueWatch(engine, sid, { kind, userId: b.userId, name: b.name, at: eventAt(ev) });
+}
+
+function onRoleEvent(ctx, ev, kind) {
+  const { engine } = ctx;
+  const r = roleShape(ev);
+  const sid = r.serverId;
+  if (!sid || !r.roleId) return;
+  if (kind === 'role_delete') countDeletion(engine, sid, 'role_delete', { targetId: r.roleId, ev });
+  if (tooLate(ev)) return;
+  const cfg = watchConfig(engine, sid);
+  if (!cfg.server || !cfg.channel) return;
+  const item = { kind, roleId: r.roleId, name: r.name, everyone: everyoneShape(r, sid), at: eventAt(ev) };
+  if (selfItem(engine, sid, item)) return;
+  queueWatch(engine, sid, item);
+}
+
+function onChannelEvent(ctx, ev, kind) {
+  const { engine } = ctx;
+  const c = channelShape(ev);
+  const sid = c.serverId;
+  if (!sid || !c.channelId) return;
+  if (kind === 'channel_delete') countDeletion(engine, sid, 'channel_delete', { targetId: c.channelId, ev });
+  if (tooLate(ev)) return;
+  const cfg = watchConfig(engine, sid);
+  if (!cfg.server || !cfg.channel || c.channelId === cfg.channel) return;
+  const item = { kind, channelId: c.channelId, name: c.name, at: eventAt(ev) };
+  if (selfItem(engine, sid, item)) return;
+  queueWatch(engine, sid, item);
+}
+
+function rememberMember(s, key, value) {
+  s.lastKnown.delete(key);
+  s.lastKnown.set(key, value);
+  while (s.lastKnown.size > MAX_LAST_KNOWN) s.lastKnown.delete(s.lastKnown.keys().next().value);
+}
+
+function onMemberUpdate(ctx, ev) {
+  const { engine } = ctx;
+  const m = memberUpdateShape(ev);
+  const sid = m.serverId;
+  if (!sid || !m.userId) return;
+  const cfg = watchConfig(engine, sid);
+  const s = watchState(engine);
+  const key = `${sid}:${m.userId}`;
+  if (!cfg.members || !cfg.channel) {
+    s.lastKnown.delete(key);
+    return;
+  }
+  const prev = s.lastKnown.get(key) || null;
+  const roles = m.roles ? m.roles.filter((r) => r !== sid && r !== 'everyone') : null;
+  rememberMember(s, key, {
+    roles: roles ?? prev?.roles ?? null,
+    nickname: m.hasNick ? m.nickname : prev?.nickname ?? null,
+    nickKnown: m.hasNick || !!prev?.nickKnown,
+  });
+  if (tooLate(ev)) return;
+  const at = eventAt(ev);
+  const items = [];
+  if (!prev || (!prev.roles && roles)) {
+    if (!roles) return;
+    items.push({ kind: 'member', userId: m.userId, roles, nickname: m.nickname, at });
+  } else {
+    let rolesChanged = false;
+    if (roles && prev.roles) {
+      const { added, removed } = diffRoles(prev.roles, roles);
+      rolesChanged = added.length > 0 || removed.length > 0;
+      const a = added.filter((rid) => !selfDid(engine, sid, 'role_add', { targetId: m.userId, roleId: rid }));
+      const r = removed.filter((rid) => !selfDid(engine, sid, 'role_remove', { targetId: m.userId, roleId: rid }));
+      if (a.length || r.length) items.push({ kind: 'member_roles', userId: m.userId, added: a, removed: r, at });
+    }
+    const before = prev.nickname ?? null;
+    if (m.hasNick && m.nickname !== before && (prev.nickKnown || !rolesChanged)) {
+      items.push({ kind: 'nick', userId: m.userId, before, beforeKnown: !!prev.nickKnown, after: m.nickname, at });
+    }
+  }
+  for (const it of items) if (!selfItem(engine, sid, it)) queueWatch(engine, sid, it);
+}
+
+function onMemberLeave(ctx, ev) {
+  const sid = ev?.server_id;
+  const uid = ev?.user_id ?? ev?.member?.id;
+  const s = watchStates.get(ctx.engine);
+  if (s && sid && uid) s.lastKnown.delete(`${sid}:${uid}`);
+}
+
+function setServerLog(engine, sid, patch) {
+  const cfg = engine.settings.patchApp(sid, ID, patch);
+  const s = watchStates.get(engine);
+  if (s && cfg.logMembers !== true) for (const k of [...s.lastKnown.keys()]) if (k.startsWith(`${sid}:`)) s.lastKnown.delete(k);
+  return cfg;
+}
+
+async function runServerLog(ctx, key, value) {
+  const text = SERVER_LOG_TEXT[key];
+  const cfg = watchConfig(ctx.engine, ctx.serverId);
+  const how = Object.entries(SERVER_LOG_KINDS).find(([, k]) => k === key)?.[0] || 'server';
+  if (value === null || value === undefined) {
+    return ctx.info(text.label, `${serverLogStatus(cfg)}\n\nTurn it on or off with \`/mod log ${how} on\` or \`/mod log ${how} off\`.\nWhere Yapin's audit log is on (still in testing) and my role has **View Audit Log**, the log says who did it.`);
+  }
+  setServerLog(ctx.engine, ctx.serverId, { [key]: value });
+  const where = cfg.channel;
+  const tail = value && !where ? '\nThere is no log channel yet. Pick one with `/mod log #mod-log`.' : value && where ? `\nThey go to <#${where}>.` : '';
+  return ctx.ok(`${text.label} ${value ? 'on' : 'off'}`, `${value ? text.on : text.off}${tail}`);
+}
+
+async function resolvePingRoles(ctx, words) {
+  const out = [];
+  for (const w of words) {
+    if (/^@?(everyone|here)$/i.test(w)) return { error: "I won't ping everyone. Pick a staff role, like `/mod alerts ping @Admins`." };
+    const role = await ctx.findRole(w);
+    if (!role) return { error: `I couldn't find the role **${clip(noPing(w), 40)}**. Mention it, like \`/mod alerts ping @Admins\`.` };
+    if (isEveryoneRole(role, ctx.serverId)) return { error: "I won't ping everyone. Pick a staff role, like `/mod alerts ping @Admins`." };
+    if (!out.includes(role.id)) out.push(role.id);
+  }
+  if (out.length > NUKE.pingMax) return { error: `Pick up to ${NUKE.pingMax} roles to ping.` };
+  return { ids: out };
+}
+
+function pingWords(raw) {
+  const text = String(raw ?? '').trim();
+  if (!text || PING_OFF.test(text)) return [];
+  return (text.includes(',') ? text.split(',') : tokenize(text)).map((w) => w.trim()).filter(Boolean);
+}
+
+async function runAlerts(ctx, tokens) {
+  const p = parseAlertArgs(tokens);
+  const cfg = watchConfig(ctx.engine, ctx.serverId);
+  if (p.show) return ctx.info('Deletion alerts', `${alertStatus(cfg)}\n\n${ALERT_USAGE}`);
+  if (p.error) return ctx.warn("I didn't get that", ALERT_ERRORS[p.error] || ALERT_ERRORS.usage);
+  if (p.on !== undefined) {
+    ctx.patchConfig({ nukeAlert: p.on });
+    if (!p.on) watchState(ctx.engine).tracker.clearServer(ctx.serverId);
+    return ctx.ok(p.on ? 'Deletion alerts on' : 'Deletion alerts off', alertStatus(watchConfig(ctx.engine, ctx.serverId)));
+  }
+  if (p.ping) {
+    const r = await resolvePingRoles(ctx, p.ping);
+    if (r.error) return ctx.warn("Those roles didn't work", r.error);
+    ctx.patchConfig({ nukePing: r.ids });
+    return ctx.ok('Alert pings saved', r.ids.length ? `Deletion alerts ping ${r.ids.map((id) => `<@&${id}>`).join(' ')}.` : 'Deletion alerts ping nobody.');
+  }
+  const patch = { nukeCount: p.count };
+  if (p.minutes) patch.nukeMinutes = p.minutes;
+  ctx.patchConfig(patch);
+  return ctx.ok('Deletion alerts saved', alertStatus(watchConfig(ctx.engine, ctx.serverId)));
+}
+
+async function whoDidText(ctx) {
+  const engine = ctx.engine;
+  const sid = ctx.serverId;
+  const state = typeof engine.audit?.available === 'function' ? engine.audit.available(sid) : null;
+  if (state === true) return "🟢 Shown from Yapin's audit log";
+  const [a, b] = await Promise.all([
+    engine.perms.botCan(sid, 'view_audit_log').catch(() => ({ ok: true })),
+    engine.perms.botCan(sid, 'manage_server').catch(() => ({ ok: true })),
+  ]);
+  if (!a.ok && !b.ok) return 'My role needs **View Audit Log** to show who did it';
+  if (state === false) return "⚪ Yapin' isn't sharing its audit log here yet";
+  return "⚪ Not checked yet. I look the first time something is logged.";
+}
+
+async function alertForm(ctx) {
+  const cfg = watchConfig(ctx.engine, ctx.serverId);
+  const roles = cfg.nukePing.length ? await ctx.roles().catch(() => []) : [];
+  const names = cfg.nukePing.map((id) => (roles || []).find((r) => r.id === id)?.name).filter(Boolean).map((n) => `@${n}`);
+  return ctx.form({
+    title: 'Deletion alerts',
+    action: 'nukesave',
+    fields: [
+      { id: 'count', label: `How many deletions or bans (${NUKE.countMin} to ${NUKE.countMax})`, style: 'short', value: String(cfg.nukeCount), max: 2 },
+      { id: 'minutes', label: `Within how many minutes (${NUKE.minutesMin} to ${NUKE.minutesMax})`, style: 'short', value: String(cfg.nukeMinutes), max: 3 },
+      { id: 'ping', label: 'Roles to ping (or none)', style: 'short', value: names.join(', '), required: false, max: 300 },
+    ],
+  });
+}
+
+async function saveAlertForm(ctx) {
+  if (await refuseUnless(ctx, 'admin')) return undefined;
+  const count = checkCount(ctx.values?.count);
+  if (count === null) return ctx.warn("That number didn't work", ALERT_ERRORS.count);
+  const minutes = checkMinutes(ctx.values?.minutes);
+  if (minutes === null) return ctx.warn("That time didn't work", ALERT_ERRORS.minutes);
+  const r = await resolvePingRoles(ctx, pingWords(ctx.values?.ping));
+  if (r.error) return ctx.warn("Those roles didn't work", r.error);
+  ctx.patchConfig({ nukeCount: count, nukeMinutes: minutes, nukePing: r.ids });
+  return ctx.ok('Deletion alerts saved', alertStatus(watchConfig(ctx.engine, ctx.serverId)));
+}
+
+async function validatePingRoles(ctx, v) {
+  const ids = idList(v);
+  if (!ids) return reject('Pick roles from the list.');
+  const out = [];
+  for (const id of ids) {
+    const role = await roleById(ctx, id);
+    if (!role) return reject(`No role matches **${clip(id, 40)}**.`);
+    if (isEveryoneRole(role, ctx.serverId)) return reject("Alerts can't ping everyone. Pick a staff role.");
+    if (!out.includes(role.id)) out.push(role.id);
+  }
+  if (out.length > NUKE.pingMax) return reject(`Pick up to ${NUKE.pingMax} roles.`);
+  return accept(out);
+}
+
+function inviteMakerOf(engine, sid, code) {
+  try {
+    const maker = engine.service('welcome')?.inviteMaker?.(sid, code);
+    return typeof maker === 'string' && maker ? maker : null;
+  } catch {
+    return null;
+  }
+}
+
+async function settingsView(ctx) {
   const cfg = ctx.config();
   const core = ctx.core();
   const log = core.logChannel;
   const days = Number(cfg.warnDecayDays) || 0;
+  const watch = watchConfig(ctx.engine, ctx.serverId);
   const fields = [
     { name: 'DM people before kick, ban or timeout', value: cfg.dmOnAction ? '🟢 On' : '⚪ Off', inline: false },
     { name: 'Warnings count for', value: days ? `${days} day${days === 1 ? '' : 's'}` : 'Forever', inline: true },
     { name: 'Automatic steps', value: formatSteps(cfg.escalation) || 'None', inline: true },
     { name: 'Log channel', value: log ? `<#${log}>` : 'Not set. Type `/mod log #mod-log` to pick one.', inline: false },
     { name: 'Message logs', value: `${msgStatusText(ctx.engine, ctx.serverId)}\n-# \`/mod log messages on\``, inline: false },
+    { name: 'Server log', value: `${serverLogStatus(watch)}\n-# \`/mod log bans on\`, \`/mod log server on\`, \`/mod log members on\``, inline: false },
+    { name: 'Who did it', value: await whoDidText(ctx), inline: true },
+    { name: 'Deletion alerts', value: `${watch.nuke ? `🟢 On: ${watch.nukeCount} in ${watch.nukeMinutes} min` : '⚪ Off'}\n-# \`/mod alerts\``, inline: true },
     { name: 'Extra mod roles', value: `${roleList(core.modRoles)}\n-# \`/mod modrole add @role\``, inline: true },
     { name: 'Extra admin roles', value: `${roleList(core.adminRoles)}\n-# \`/mod adminrole add @role\` (owner)`, inline: true },
   ];
+  const onOff = (v) => (v ? 'On' : 'Off');
   return {
     embeds: [card({ title: `${ICONS.mod} Mod settings`, body: 'How moderation works on this server.', fields, color: 'mod' })],
     components: [
@@ -2090,6 +2561,15 @@ function settingsView(ctx) {
       row(
         button(cfg.logEdits ? 'Stop logging edits' : 'Log message edits', cid('msgedits'), 'secondary', '✏️'),
         button(cfg.logDeletes ? 'Stop logging deletes' : 'Log message deletes', cid('msgdeletes'), 'secondary', '🗑️'),
+      ),
+      row(
+        button(`Log hand bans: ${onOff(watch.bans)}`, cid('logbans'), 'secondary', '🔨'),
+        button(`Log role & channel changes: ${onOff(watch.server)}`, cid('logserver'), 'secondary', '🧩'),
+        button(`Log member roles: ${onOff(watch.members)}`, cid('logmembers'), 'secondary', '🎭'),
+      ),
+      row(
+        button(`Deletion alerts: ${onOff(watch.nuke)}`, cid('nuke'), watch.nuke ? 'secondary' : 'primary', '🚨'),
+        button('Alert settings', cid('nukeset'), 'secondary', '⚙️'),
       ),
     ],
   };
@@ -2153,14 +2633,15 @@ async function route(ctx, sub, tokens) {
     if (sub === 'slowmode') return await runSlowmode(ctx, tokens);
     if (sub === 'lock') return await runLock(ctx, tokens, true);
     if (sub === 'unlock') return await runLock(ctx, tokens, false);
-    if (sub === 'settings') return await ctx.ephemeral(settingsView(ctx));
+    if (sub === 'settings') return await ctx.ephemeral(await settingsView(ctx));
     if (sub === 'note') return await runNote(ctx, tokens);
     if (sub === 'unnote') return await removeNote(ctx, tokens);
     if (sub === 'notes') return await showNotes(ctx, tokens);
     if (sub === 'user') return await runLookup(ctx, tokens);
-    if (sub === 'log' || sub === 'modrole' || sub === 'adminrole') {
+    if (sub === 'log' || sub === 'alerts' || sub === 'modrole' || sub === 'adminrole') {
       await requireFresh(ctx, 'admin');
       if (sub === 'log') return await runLogChannel(ctx, tokens);
+      if (sub === 'alerts') return await runAlerts(ctx, tokens);
       return await runStaffRoles(ctx, sub, tokens);
     }
     return await showPanel(ctx);
@@ -2239,6 +2720,47 @@ const DASHBOARD = [
     help: 'Posts deleted messages to the log channel. Text only shows for messages sent while YapOS was running.',
     validate: (ctx, v) => (typeof v === 'boolean' ? accept(v) : reject('Use on or off.')),
   },
+  {
+    key: 'logBans', label: 'Log bans done by hand', type: 'boolean', web: true,
+    help: "Logs bans and unbans done in Yapin' itself, not with YapOS. Where Yapin's audit log is on, it says who did it.",
+    validate: (ctx, v) => (typeof v === 'boolean' ? accept(v) : reject('Use on or off.')),
+  },
+  {
+    key: 'logServer', label: 'Log role and channel changes', type: 'boolean', web: true,
+    help: 'Logs new, changed and deleted roles, and new and deleted channels. Changes YapOS makes itself are left out.',
+    validate: (ctx, v) => (typeof v === 'boolean' ? accept(v) : reject('Use on or off.')),
+  },
+  {
+    key: 'logMembers', label: 'Log member role and nickname changes', type: 'boolean', web: true,
+    help: 'Logs roles given or taken away and nickname changes. Can be busy in big servers.',
+    validate: (ctx, v) => (typeof v === 'boolean' ? accept(v) : reject('Use on or off.')),
+  },
+  {
+    key: 'nukeAlert', label: 'Mass deletion alerts', type: 'boolean', web: true,
+    help: 'Posts one alert in the mod log when one person deletes lots of channels or roles, or bans lots of members, in a short time. It never punishes anyone.',
+    validate: (ctx, v) => (typeof v === 'boolean' ? accept(v) : reject('Use on or off.')),
+  },
+  {
+    key: 'nukeCount', label: 'Deletions or bans before an alert', type: 'number', web: true, min: NUKE.countMin, max: NUKE.countMax, step: 1,
+    help: 'How many channel or role deletions and bans by one person set off the alert.',
+    validate: (ctx, v) => {
+      const n = checkCount(v);
+      return n === null ? reject(ALERT_ERRORS.count) : accept(n);
+    },
+  },
+  {
+    key: 'nukeMinutes', label: 'Alert time window (minutes)', type: 'number', web: true, min: NUKE.minutesMin, max: NUKE.minutesMax, step: 1,
+    help: 'They all have to happen within this many minutes.',
+    validate: (ctx, v) => {
+      const n = typeof v === 'number' && Number.isInteger(v) ? (v >= NUKE.minutesMin && v <= NUKE.minutesMax ? v : null) : checkMinutes(v);
+      return n === null ? reject(ALERT_ERRORS.minutes) : accept(n);
+    },
+  },
+  {
+    key: 'nukePing', label: 'Roles to ping on an alert', type: 'roles', web: true, max: NUKE.pingMax,
+    help: 'Up to 5 roles pinged when a mass deletion alert is posted. Empty pings nobody.',
+    validate: validatePingRoles,
+  },
   { key: 'core.modRoles', label: 'Extra mod roles', type: 'roles', web: false, max: 10, help: 'People with these roles count as YapOS moderators.', note: 'Change these in the server with /mod modrole add @role.' },
   { key: 'core.adminRoles', label: 'Extra admin roles', type: 'roles', web: false, max: 10, help: 'People with these roles count as YapOS admins.', note: 'Only the server owner can change these, with /mod adminrole add @role.' },
 ];
@@ -2259,6 +2781,13 @@ export const { setup, teardown, check } = defineApp({
     escalation: DEFAULT_ESCALATION,
     logEdits: false,
     logDeletes: false,
+    logBans: true,
+    logServer: true,
+    logMembers: false,
+    nukeAlert: true,
+    nukeCount: NUKE.count,
+    nukeMinutes: NUKE.minutes,
+    nukePing: [],
   },
 
   events: {
@@ -2266,7 +2795,16 @@ export const { setup, teardown, check } = defineApp({
     message_update: msgOnUpdate,
     message_delete: msgOnDelete,
     message_delete_bulk: msgOnBulk,
-    server_remove: msgOnServerGone,
+    server_remove: onServerGone,
+    ban_add: (ctx, ev) => onBanEvent(ctx, ev, false),
+    ban_remove: (ctx, ev) => onBanEvent(ctx, ev, true),
+    role_create: (ctx, ev) => onRoleEvent(ctx, ev, 'role_create'),
+    role_update: (ctx, ev) => onRoleEvent(ctx, ev, 'role_update'),
+    role_delete: (ctx, ev) => onRoleEvent(ctx, ev, 'role_delete'),
+    channel_create: (ctx, ev) => onChannelEvent(ctx, ev, 'channel_create'),
+    channel_delete: (ctx, ev) => onChannelEvent(ctx, ev, 'channel_delete'),
+    member_update: onMemberUpdate,
+    member_leave: onMemberLeave,
   },
 
   commands: {
@@ -2284,7 +2822,7 @@ export const { setup, teardown, check } = defineApp({
   components: {
     home: { perm: 'mod', run: showPanel },
     cases: { perm: 'mod', run: staff('mod', (ctx) => showCases(ctx, [])) },
-    settings: { perm: 'mod', run: staff('mod', (ctx) => ctx.ephemeral(settingsView(ctx))) },
+    settings: { perm: 'mod', run: staff('mod', async (ctx) => ctx.ephemeral(await settingsView(ctx))) },
     lock: { perm: 'mod', run: staff('mod', (ctx) => runLock(ctx, [], true)) },
     unlock: { perm: 'mod', run: staff('mod', (ctx) => runLock(ctx, [], false)) },
     tlen: { perm: 'mod', run: staff('mod', pickTimeoutLength) },
@@ -2303,25 +2841,57 @@ export const { setup, teardown, check } = defineApp({
     purge: { perm: 'mod', run: staff('mod', (ctx) => runPurge(ctx, [String(buttonCount(ctx.argv[0]))])) },
     dm: {
       perm: 'admin',
-      run: staff('admin', (ctx) => {
+      run: staff('admin', async (ctx) => {
         ctx.patchConfig({ dmOnAction: !ctx.config().dmOnAction });
-        return ctx.update(settingsView(ctx));
+        return ctx.update(await settingsView(ctx));
       }),
     },
     msgedits: {
       perm: 'admin',
-      run: staff('admin', (ctx) => {
+      run: staff('admin', async (ctx) => {
         setMessageLogs(ctx.engine, ctx.serverId, { logEdits: !ctx.config().logEdits });
-        return ctx.update(settingsView(ctx));
+        return ctx.update(await settingsView(ctx));
       }),
     },
     msgdeletes: {
       perm: 'admin',
-      run: staff('admin', (ctx) => {
+      run: staff('admin', async (ctx) => {
         setMessageLogs(ctx.engine, ctx.serverId, { logDeletes: !ctx.config().logDeletes });
-        return ctx.update(settingsView(ctx));
+        return ctx.update(await settingsView(ctx));
       }),
     },
+    logbans: {
+      perm: 'admin',
+      run: staff('admin', async (ctx) => {
+        setServerLog(ctx.engine, ctx.serverId, { logBans: !watchConfig(ctx.engine, ctx.serverId).bans });
+        return ctx.update(await settingsView(ctx));
+      }),
+    },
+    logserver: {
+      perm: 'admin',
+      run: staff('admin', async (ctx) => {
+        setServerLog(ctx.engine, ctx.serverId, { logServer: !watchConfig(ctx.engine, ctx.serverId).server });
+        return ctx.update(await settingsView(ctx));
+      }),
+    },
+    logmembers: {
+      perm: 'admin',
+      run: staff('admin', async (ctx) => {
+        setServerLog(ctx.engine, ctx.serverId, { logMembers: !watchConfig(ctx.engine, ctx.serverId).members });
+        return ctx.update(await settingsView(ctx));
+      }),
+    },
+    nuke: {
+      perm: 'admin',
+      run: staff('admin', async (ctx) => {
+        const on = !watchConfig(ctx.engine, ctx.serverId).nuke;
+        ctx.patchConfig({ nukeAlert: on });
+        if (!on) watchState(ctx.engine).tracker.clearServer(ctx.serverId);
+        return ctx.update(await settingsView(ctx));
+      }),
+    },
+    nukeset: { perm: 'admin', run: staff('admin', alertForm) },
+    nukesave: { perm: 'admin', run: saveAlertForm },
     rules: {
       perm: 'admin',
       run: staff('admin', (ctx) => {
@@ -2363,10 +2933,17 @@ export const { setup, teardown, check } = defineApp({
   },
 
   onUninstall: (engine, serverId) => {
-    msgOnServerGone({ engine }, { server_id: serverId });
+    onServerGone({ engine }, { server_id: serverId });
   },
 
   dispose: (engine) => {
+    const w = watchStates.get(engine);
+    if (w) {
+      w.queue.clearAll();
+      w.tracker.reset();
+      w.lastKnown.clear();
+      watchStates.delete(engine);
+    }
     const s = msgStates.get(engine);
     if (!s) return;
     for (const p of s.pending.values()) if (p.timer) clearTimeout(p.timer);
@@ -2396,6 +2973,24 @@ export const { setup, teardown, check } = defineApp({
       pending: (sid) => msgState(engine).pending.get(sid)?.items.length ?? 0,
       setWindow: (ms) => { msgState(engine).windowMs = Math.max(0, Number(ms) || 0); },
       status: (sid) => msgStatusText(engine, sid),
+    },
+    serverLog: {
+      flush: (sid) => flushServerLog(engine, sid),
+      setWindow: (ms) => { watchState(engine).queue.setWindow(ms); },
+      pending: (sid) => watchState(engine).queue.pending(sid),
+      known: (sid, uid) => watchState(engine).lastKnown.get(`${sid}:${uid}`) || null,
+    },
+    alerts: {
+      reset: () => {
+        const w = watchState(engine);
+        w.tracker.reset();
+        w.chains.clear();
+      },
+      idle: async (sid) => {
+        const w = watchState(engine);
+        for (let i = 0; i < 50 && w.chains.get(sid); i++) await w.chains.get(sid);
+      },
+      tracker: () => watchState(engine).tracker,
     },
   }),
 
@@ -2432,6 +3027,8 @@ export const { setup, teardown, check } = defineApp({
     'Private notes: `/mod note @sam text` (no warning, no DM), `/mod notes @sam` to read them, `/mod note remove 4` to delete one.',
     'Bans, timeouts, warnings, locks and slowmode changes come with an Undo button for 10 minutes.',
     'Admins: `/mod log #mod-log` picks where actions are logged. `/mod modrole add @Helpers` makes a role count as mods.',
+    "Bans done by hand, new or deleted roles and channels, and (if you turn it on) member role and nickname changes go to the mod log: `/mod log bans on`, `/mod log server on`, `/mod log members on`. Where Yapin's audit log is on (still in testing) and my role has View Audit Log, the log says who did it.",
+    'Deletion alerts (on at first): if one person deletes 5 channels or roles, or bans 5 members, within 3 minutes, I post one alert in the mod log. I never punish anyone by myself. `/mod alerts 5 3m`, `/mod alerts ping @Admins`, `/mod alerts off`.',
     'Message logs (off at first): `/mod log messages on` logs edited and deleted messages to the log channel (`edits on` or `deletes on` for just one). Deleted text only shows for messages sent while YapOS was running; it stays in memory for up to a day and is never saved.',
     'Server owner: `/mod adminrole add @Managers` makes a role count as YapOS admins.',
   ],

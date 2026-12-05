@@ -1,6 +1,7 @@
 import { dialog } from './ui.js';
 import { commandOptionsFor, optionsProblem } from './commands.js';
 import { normalizeCommandArgs } from './parse.js';
+import { cooldownFor } from './cooldowns.js';
 
 const NAME_RE = /^[a-z0-9_-]{1,32}$/;
 const FIELD_KEY_RE = /^[A-Za-z][\w.]{0,63}$/;
@@ -9,11 +10,24 @@ const FIELD_TYPES = new Set(['boolean', 'number', 'string', 'text', 'channel', '
 function normalizeArgs(msg, options) {
   if (!msg || typeof msg !== 'object') return;
   let out = null;
-  try { out = normalizeCommandArgs(msg, options); } catch { out = null; }
+  try { out = normalizeCommandArgs({ args: msg.args, options: msg.yaposOptions ?? msg.options }, options); } catch { out = null; }
   if (!out) return;
   msg.args = out.args;
   msg.argv = out.args ? out.args.split(/\s+/) : [];
   msg.namedArgs = out.values;
+}
+
+async function coolingDown(engine, ctx, name, c) {
+  if (!engine.cooldowns || engine.config?.cooldowns === false || !ctx.userId) return false;
+  if (engine.isBotOwner(ctx.userId)) return false;
+  const seconds = cooldownFor(name, c);
+  if (!(seconds > 0)) return false;
+  const r = engine.cooldowns.check(ctx.serverId, ctx.userId, name, seconds);
+  if (r.ok) return false;
+  if (ctx.kind !== 'command' && r.warned) return true;
+  const n = Math.max(1, Math.ceil(r.waitMs / 1000));
+  await ctx.warn('Slow down', `You can use **/${name}** again in ${n} second${n === 1 ? '' : 's'}.`);
+  return true;
 }
 
 function checkDashboard(appId, fields) {
@@ -84,6 +98,7 @@ export function defineApp(def) {
         normalizeArgs(msg, hints.optionsFor(name));
         const ctx = engine.contextFor(msg, { app: meta.id });
         try {
+          if (await coolingDown(engine, ctx, name, c)) return;
           if (c.perm && ctx.serverId) await ctx.require(c.perm);
           if (c.serverOnly !== false && !ctx.serverId) return ctx.reply("That command works in servers, not here.");
           await c.run(ctx);

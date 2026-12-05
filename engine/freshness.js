@@ -32,6 +32,7 @@ export function createFreshness({ bot, engine, log, lateMs = LATE_MS, now = () =
   }
 
   function typedCommand(data) {
+    if (data.command_denied) return null;
     const forOther = Array.isArray(data.command_for) && !data.command_for.includes(bot.me?.id);
     if (forOther) return null;
     if (data.command && bot.commands.has(String(data.command).toLowerCase())) return String(data.command).toLowerCase();
@@ -135,10 +136,20 @@ export function createFreshness({ bot, engine, log, lateMs = LATE_MS, now = () =
     }
   }
 
+  function keepOptions(ev) {
+    if (!ev || typeof ev !== 'object' || (ev.type !== 'command' && ev.type !== 'message')) return;
+    const data = ev.data;
+    const given = data?.options;
+    if (!given || typeof given !== 'object') return;
+    const filled = Array.isArray(given) ? given.length > 0 : Object.keys(given).length > 0;
+    if (filled && data.yaposOptions === undefined) data.yaposOptions = given;
+  }
+
   function install() {
     if (bot.handle?.yaposFresh) return;
     const original = bot.handle.bind(bot);
     const wrapped = async (ev) => {
+      keepOptions(ev);
       const next = await filter(ev);
       if (next) return original(next);
       return undefined;

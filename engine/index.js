@@ -11,6 +11,10 @@ import { createPrompts } from './prompts.js';
 import { createContext, createEphemeralTracker } from './context.js';
 import { createYapinApi } from './yapin-api.js';
 import { createFreshness } from './freshness.js';
+import { createSelfActions } from './self-actions.js';
+import { createAudit } from './audit.js';
+import { createTyping } from './typing.js';
+import { createCooldowns } from './cooldowns.js';
 import { createScheduler } from './scheduler.js';
 import { createAppRegistry, createYap } from './apps.js';
 import { createDashboard } from './dashboard.js';
@@ -47,7 +51,9 @@ export function detectChannels(channels) {
   return found;
 }
 
-export function createEngine({ bot, config = {}, store = createMemoryStore(), log = createLogger(), appsDir = path.join(ROOT, 'apps'), freshness: freshnessOptions = {}, scheduler: schedulerOptions = {} } = {}) {
+export function createEngine({ bot, config = {}, store = createMemoryStore(), log = createLogger(), appsDir = path.join(ROOT, 'apps'), freshness: freshnessOptions = {}, scheduler: schedulerOptions = {}, audit: auditOptions = {}, typing: typingOptions = {} } = {}) {
+  const selfActions = createSelfActions();
+  selfActions.install(bot);
   const apps = createAppRegistry();
   const settings = createSettings({ store, apps });
   const isBotOwner = (uid) => {
@@ -93,6 +99,10 @@ export function createEngine({ bot, config = {}, store = createMemoryStore(), lo
   const engine = {
     bot, config, store, log, apps, settings, perms, caps, budget, prompts, yap, services, cache, stats, startedAt, VERSION,
     yapin: createYapinApi({ bot, caps, cache, log }),
+    selfActions,
+    audit: createAudit({ bot, caps, log, ...auditOptions }),
+    typing: createTyping({ bot, caps, log, ...typingOptions }),
+    cooldowns: null,
     ephemeralReplies: createEphemeralTracker(),
     servers: { seen: new Map(), gone: new Map() },
     router: null,
@@ -158,6 +168,7 @@ export function createEngine({ bot, config = {}, store = createMemoryStore(), lo
     },
 
     dispose() {
+      engine.typing?.stopAll?.();
       engine.dashboard?.stop();
     },
 
@@ -169,10 +180,26 @@ export function createEngine({ bot, config = {}, store = createMemoryStore(), lo
   };
 
   bot.yapos = engine;
+  engine.cooldowns = createCooldowns({ now: () => engine.scheduler?.now?.() ?? Date.now() });
   engine.dashboard = createDashboard({ engine, url: config.dashboardUrl, secret: config.dashboardSecret });
   engine.scheduler = createScheduler({ store, log, engine, ...schedulerOptions });
   engine.freshness = createFreshness({ bot, engine, log, ...freshnessOptions });
   engine.freshness.install();
+  const MEMBER_EVENTS = new Set(['member_update', 'ban_add', 'ban_remove']);
+  const handleFresh = bot.handle;
+  const handleWithUpkeep = async (ev) => {
+    try {
+      return await handleFresh(ev);
+    } finally {
+      if (MEMBER_EVENTS.has(ev?.type)) {
+        const d = ev.data || {};
+        const uid = d.user_id ?? d.user?.id ?? d.member?.id ?? null;
+        if (d.server_id && uid) perms.invalidateKey(`m:${d.server_id}:${uid}`);
+      }
+    }
+  };
+  handleWithUpkeep.yaposFresh = true;
+  bot.handle = handleWithUpkeep;
   engine.router = createRouter({ bot, engine, log });
   engine.router.attach();
 
@@ -204,6 +231,8 @@ export function createEngine({ bot, config = {}, store = createMemoryStore(), lo
   bot.on('command', () => { stats.commands++; });
   bot.on('interaction', () => { stats.interactions++; });
   bot.on('member_join', (ev) => cache.invalidate(ev.server_id));
+  const forgetRoles = (ev) => { if (ev?.server_id) perms.invalidateKey(`r:${ev.server_id}`); };
+  for (const name of ['role_create', 'role_update', 'role_delete']) bot.on(name, forgetRoles);
   const SERVER_GONE_DEDUPE_MS = 60_000;
   const leftServer = (sid, via) => {
     if (!sid) return;

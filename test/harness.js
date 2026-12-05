@@ -43,12 +43,15 @@ export const IDS = {
   },
 };
 
-const httpError = (status, error, retryAfter) => {
+const httpError = (status, error, retryAfter, code) => {
   const e = new Error(error);
   e.status = status;
   if (retryAfter) e.retryAfter = retryAfter;
+  if (code) e.code = code;
   return e;
 };
+const featureOff = () => httpError(403, "This isn't on for this server yet", undefined, 'feature_off');
+export const NEW_FEATURE_CAPS = Object.freeze({ typing: 'typing', memberSearch: 'member_search', audit: 'audit_log', invites: 'invite_create' });
 
 export function createFakeYapin() {
   const R = IDS.roles;
@@ -99,13 +102,20 @@ export function createFakeYapin() {
     dms: {},
     webhooks: [],
     voice: {},
+    typing: [],
+    audit: {},
+    auditDenied: new Set(),
+    invites: {},
+    inviteDenied: new Set(),
   };
 
   const calls = [];
   const answers = [];
   const failures = [];
-  const features = { selects: true, modals: true, files: true, dms: true, roles: true, v2: true, emojis: true, webhooks: true };
+  const features = { selects: true, modals: true, files: true, dms: true, roles: true, v2: true, emojis: true, webhooks: true, typing: false, memberSearch: false, audit: false, invites: false };
   let msgSeq = 0;
+  let auditSeq = 0;
+  let inviteSeq = 0;
   const clock = { t: Date.parse('2026-11-07T12:00:00Z') };
 
   const userIds = () => new Set(Object.values(state.members).flat().map((m) => m.id));
@@ -167,6 +177,15 @@ export function createFakeYapin() {
     ['PATCH', /^\/servers\/([^/]+)\/roles\/([^/]+)$/, ([sid, rid], b) => { const r = state.roles[sid].find((x) => x.id === rid); if (!r) throw httpError(404, 'No such role'); Object.assign(r, Object.fromEntries(Object.entries(b).filter(([, v]) => v !== undefined))); return { role: r }; }],
     ['DELETE', /^\/servers\/([^/]+)\/roles\/([^/]+)$/, ([sid, rid]) => { state.roles[sid] = state.roles[sid].filter((r) => r.id !== rid); return { ok: true }; }],
     ['GET', /^\/servers\/([^/]+)\/members\?/, ([sid], b, q) => {
+      if (q.has('query')) {
+        if (!features.memberSearch) throw featureOff();
+        const text = String(q.get('query') || '').toLowerCase();
+        const limit = Math.max(1, Math.min(100, Number(q.get('limit') || 25)));
+        const names = (m) => [m.username, m.display_name, m.nickname].filter(Boolean).map((n) => String(n).toLowerCase());
+        const hits = (state.members[sid] || []).filter((m) => names(m).some((n) => n.startsWith(text)));
+        const exact = hits.filter((m) => names(m).includes(text));
+        return { members: [...exact, ...hits.filter((m) => !exact.includes(m))].slice(0, limit) };
+      }
       const all = [...state.members[sid]].sort((a, b2) => a.id.localeCompare(b2.id));
       const after = q.get('after');
       const start = after ? all.findIndex((m) => m.id === after) + 1 : 0;
@@ -350,7 +369,41 @@ export function createFakeYapin() {
       return { ok: true, message, ...(replyId ? { reply_id: replyId } : {}) };
     }],
     ['GET', /^\/servers\/([^/]+)\/voice$/, ([sid]) => ({ voice: state.channels[sid].filter((c) => c.type === 'voice').map((c) => ({ channel_id: c.id, user_ids: [...(state.voice[c.id] || [])] })) })],
-    ['GET', /^\/servers\/([^/]+)\/invites$/, () => ({ invites: [] })],
+    ['GET', /^\/servers\/([^/]+)\/invites$/, ([sid]) => ({ invites: [...(state.invites[sid] || [])] })],
+    ['POST', /^\/servers\/([^/]+)\/invites$/, ([sid]) => {
+      if (!features.invites) throw featureOff();
+      if (state.inviteDenied.has(sid)) throw httpError(403, 'Missing permission', undefined, 'missing_permission');
+      const n = ++inviteSeq;
+      const invite = { code: `inv${n}`, url: `https://www.yapin.gg/invite/inv${n}`, inviter_id: IDS.bot, uses: 0, max_uses: 0, expires_at: null, vanity: false, created_at: new Date(clock.t).toISOString() };
+      (state.invites[sid] ||= []).push(invite);
+      return { invite };
+    }],
+    ['DELETE', /^\/servers\/([^/]+)\/invites\/([^/]+)$/, ([sid, code]) => {
+      if (!features.invites) throw featureOff();
+      const c = decodeURIComponent(code);
+      const list = state.invites[sid] || [];
+      if (!list.some((i) => i.code === c)) throw httpError(404, 'No such invite', undefined, 'not_found');
+      state.invites[sid] = list.filter((i) => i.code !== c);
+      return { ok: true };
+    }],
+    ['GET', /^\/servers\/([^/]+)\/audit-log$/, ([sid], b, q) => {
+      if (!features.audit) throw featureOff();
+      if (state.auditDenied.has(sid)) throw httpError(403, 'Missing permission', undefined, 'missing_permission');
+      let list = [...(state.audit[sid] || [])].map((e, i) => ({ e, i })).sort((x, y) => (Date.parse(y.e.created_at) - Date.parse(x.e.created_at)) || (y.i - x.i)).map((x) => x.e);
+      const before = q.get('before');
+      if (before) { const at = list.findIndex((e) => e.id === before); list = at >= 0 ? list.slice(at + 1) : list; }
+      const action = q.get('action');
+      if (action) list = list.filter((e) => String(e.action).includes(action));
+      const actor = q.get('user_id');
+      if (actor) list = list.filter((e) => e.actor_id === actor);
+      const limit = Math.max(1, Math.min(100, Number(q.get('limit') || 50)));
+      return { entries: list.slice(0, limit) };
+    }],
+    ['POST', /^\/channels\/([^/]+)\/typing$/, ([cid]) => {
+      if (!features.typing) throw featureOff();
+      state.typing.push({ channel_id: cid, at: clock.t });
+      return { ok: true };
+    }],
     ['GET', /^\/servers\/([^/]+)\/emojis$/, () => ({ emojis: [], limit: 50 })],
     ['GET', /^\/webhooks$/, () => ({ webhooks: state.webhooks })],
     ['POST', /^\/channels\/([^/]+)\/webhooks$/, ([cid], b) => { if (!features.webhooks) throw httpError(403, 'Bot webhooks are in testing'); const w = { id: uuid(8), channel_id: cid, name: b.name, token: 'secret' }; state.webhooks.push(w); return { webhook: w }; }],
@@ -394,7 +447,7 @@ export function createFakeYapin() {
     for (const f of failures) {
       if ((f.method === '*' || f.method === method) && f.path.test(fullPath) && f.times !== 0) {
         if (f.times > 0) f.times--;
-        throw httpError(f.status, f.error || `fake failure ${f.status}`, f.retryAfter);
+        throw httpError(f.status, f.error || `fake failure ${f.status}`, f.retryAfter, f.code);
       }
     }
     for (const [m, re, fn] of routes) {
@@ -409,7 +462,12 @@ export function createFakeYapin() {
 
   return {
     api, state, calls, answers, features, clock, pendingInteractions, ephemeralReplies, nonces,
-    fail(method, pathRe, { status = 403, error = 'Missing permission', times = -1, retryAfter } = {}) { failures.push({ method, path: pathRe, status, error, times, retryAfter }); },
+    fail(method, pathRe, { status = 403, error = 'Missing permission', times = -1, retryAfter, code } = {}) { failures.push({ method, path: pathRe, status, error, times, retryAfter, code }); },
+    addAudit(serverId, { actor_id = null, action, target_kind = null, target_id = null, target_name = null, extra = null, created_at = new Date(Date.now()).toISOString() } = {}) {
+      const entry = { id: `au${String(++auditSeq).padStart(6, '0')}`, actor_id, action, target_kind, target_id, target_name, extra, created_at };
+      (state.audit[serverId] ||= []).push(entry);
+      return entry;
+    },
     clearFailures() { failures.length = 0; },
     userIds, memberOf, channelById, serverOfChannel,
     messagesIn: (cid) => (state.messages[cid] || []).filter((m) => !m.deleted),
@@ -436,10 +494,10 @@ export function eventStamp({ createdAt = null, lateBy = 0 } = {}) {
   return new Date(Date.now() - (Number(lateBy) || 0)).toISOString();
 }
 
-export async function createHarness({ verified = false, store = createMemoryStore(), appsDir = APPS_DIR, loadApps = true, apps = null, features = {}, freshness = {}, fakeClock = false, scheduler = {} } = {}) {
+export async function createHarness({ verified = false, store = createMemoryStore(), appsDir = APPS_DIR, loadApps = true, apps = null, features = {}, freshness = {}, fakeClock = false, scheduler = {}, autoAckMs = false, cooldowns = false, probeNewFeatures = false, audit = {}, typing = {} } = {}) {
   const fake = createFakeYapin();
   Object.assign(fake.features, features);
-  const bot = new Bot('yb_test_token_not_real', { log: false, gateway: false });
+  const bot = new Bot('yb_test_token_not_real', { log: false, gateway: false, autoAckMs: autoAckMs ?? false });
   bot.api = (method, p, body) => fake.api(method, p, body);
   bot.me = await fake.api('GET', '/me');
   const lines = [];
@@ -450,7 +508,14 @@ export async function createHarness({ verified = false, store = createMemoryStor
     setTimeout: (fn, ms) => { const t = { fn, ms, at: fake.clock.t + ms, unref() { return t; } }; timers.push(t); return t; },
     clearTimeout: (t) => { const i = timers.indexOf(t); if (i >= 0) timers.splice(i, 1); },
   };
-  const engine = createEngine({ bot, config: { verified }, store, log, appsDir, freshness, scheduler: fakeClock ? { ...fakeTimers, ...scheduler } : scheduler });
+  const engine = createEngine({ bot, config: { verified, cooldowns: cooldowns ?? false }, store, log, appsDir, freshness, scheduler: fakeClock ? { ...fakeTimers, ...scheduler } : scheduler, audit: { minGapMs: 0, retryDelayMs: 0, ...audit }, typing });
+  if (!probeNewFeatures) {
+    for (const [flag, cap] of Object.entries(NEW_FEATURE_CAPS)) {
+      if (fake.features[flag]) continue;
+      engine.caps.mark(IDS.server, cap, false, 'off in the test harness');
+      engine.caps.mark(null, cap, false, 'off in the test harness');
+    }
+  }
   if (loadApps) await engine.load(apps ? [...new Set(['system', ...apps])] : null);
 
   let evId = 1000;
@@ -582,8 +647,51 @@ export async function createHarness({ verified = false, store = createMemoryStor
     },
 
     async event(type, data = {}, { createdAt = null, lateBy = 0 } = {}) {
-      await bot.handle({ id: ++evId, type, data, created_at: eventStamp({ createdAt, lateBy }) });
+      await bot.handle({ id: ++evId, type, data: { server_id: S, ...data }, created_at: eventStamp({ createdAt, lateBy }) });
       await settle();
+    },
+
+    async memberUpdate(userId, { roles, nickname, server = S, createdAt = null, lateBy = 0 } = {}) {
+      const m = fake.memberOf(server, userId);
+      if (m && Array.isArray(roles)) m.roles = [...roles];
+      if (m && nickname !== undefined) m.nickname = nickname;
+      const data = { server_id: server, user_id: userId, nickname: nickname !== undefined ? nickname : m?.nickname ?? null, roles: Array.isArray(roles) ? [...roles] : [...(m?.roles || [])] };
+      await bot.handle({ id: ++evId, type: 'member_update', data, created_at: eventStamp({ createdAt, lateBy }) });
+      await settle();
+      return data;
+    },
+
+    async roleEvent(kind, role, { server = S, createdAt = null, lateBy = 0 } = {}) {
+      if (!['create', 'update', 'delete'].includes(kind)) throw new Error('h.roleEvent kind is create, update or delete');
+      const list = (fake.state.roles[server] ||= []);
+      const known = list.find((r) => r.id === role.id);
+      if (kind === 'create' && !known) list.push({ position: 1, perms: {}, auto: null, mentionable: false, color: null, ...role });
+      if (kind === 'update' && known) Object.assign(known, role);
+      if (kind === 'delete') fake.state.roles[server] = list.filter((r) => r.id !== role.id);
+      const data = { server_id: server, role: { ...(known || {}), ...role } };
+      await bot.handle({ id: ++evId, type: `role_${kind}`, data, created_at: eventStamp({ createdAt, lateBy }) });
+      await settle();
+      return data;
+    },
+
+    async banEvent(userId, { removed = false, server = S, username, createdAt = null, lateBy = 0 } = {}) {
+      const name = username ?? fake.memberOf(server, userId)?.username ?? 'someone';
+      const bans = (fake.state.bans[server] ||= []);
+      if (removed) fake.state.bans[server] = bans.filter((x) => x.user_id !== userId);
+      else if (!bans.some((x) => x.user_id === userId)) bans.push({ user_id: userId, banned_by: null, created_at: new Date(fake.clock.t).toISOString(), user: null });
+      const data = { server_id: server, user_id: userId, username: name };
+      await bot.handle({ id: ++evId, type: removed ? 'ban_remove' : 'ban_add', data, created_at: eventStamp({ createdAt, lateBy }) });
+      await settle();
+      return data;
+    },
+
+    async channelDeleted(channelId, { server = S, createdAt = null, lateBy = 0 } = {}) {
+      const ch = fake.channelById(channelId);
+      if (fake.state.channels[server]) fake.state.channels[server] = fake.state.channels[server].filter((c) => c.id !== channelId);
+      const data = { ...(ch || { id: channelId, name: 'deleted', type: 'text', kind: 'text' }), server_id: server, object: 'channel' };
+      await bot.handle({ id: ++evId, type: 'channel_delete', data, created_at: eventStamp({ createdAt, lateBy }) });
+      await settle();
+      return data;
     },
 
     answersFor: (iid) => fake.answers.filter((a) => a.interactionId === iid),

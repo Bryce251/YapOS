@@ -25,9 +25,9 @@ Needs Node.js 18 or newer (22+ so the live gateway is used; older versions fall 
 | App | Commands |
 |---|---|
 | System | `/menu` `/help` `/status` `/apps` `/yap` |
-| Mod | `/mod` (also `/mod log`, `/mod modrole`) `/warn` `/timeout` `/kick` `/ban` `/purge` `/lock` `/unlock` `/case` |
+| Mod | `/mod` (also `/mod log`, `/mod log bans`, `/mod log server`, `/mod log members`, `/mod alerts`, `/mod modrole`) `/warn` `/timeout` `/kick` `/ban` `/purge` `/lock` `/unlock` `/case` |
 | Automod | `/automod` |
-| Welcome | `/welcome` |
+| Welcome | `/welcome` (also `/welcome invite` for an invite link you can delete again) |
 | Roles | `/roles` |
 | Levels | `/rank` `/leaderboard` `/levels` (one level per person across every server, and one global leaderboard) |
 | Tickets | `/ticket` `/tickets` |
@@ -52,9 +52,10 @@ Put the bot's role **above** the roles it should manage or moderate, and tick wh
 
 | App | Needs |
 |---|---|
-| Mod | Kick, Ban (temporary bans too), Timeout Members, Manage Messages (purge), Manage Channels (lock, slowmode) |
+| Mod | Kick, Ban (temporary bans too), Timeout Members, Manage Messages (purge), Manage Channels (lock, slowmode), View Audit Log (to show who did it in the mod log, and for deletion alerts) |
 | Automod | Manage Messages; Timeout Members and Kick for those actions; Manage Roles for the raid lockdown (it changes @everyone, a testing feature) |
 | Roles, Welcome, Levels | Manage Roles, with the bot's role above the roles it gives |
+| Welcome | Create Invite (for `/welcome invite` links, a testing feature) |
 | Tickets | Manage Channels and Manage Roles (private ticket channels) |
 | Economy | Manage Roles only for shop items that give a role |
 | Voice | Manage Channels, Manage Roles and Move Members, with the bot's role above the room roles |

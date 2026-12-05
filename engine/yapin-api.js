@@ -6,10 +6,18 @@ const MAX_CHANNEL_USERS = 50;
 const THREADS_PER_WINDOW = 10;
 const THREAD_WINDOW_MS = 10 * 60_000;
 const THREAD_LIMIT_TEXT = "Yapin' allows 10 new threads every 10 minutes in a server. Try again in a few minutes.";
+const SEARCH_CALLS_PER_MIN = 25;
+const SEARCH_CACHE_MS = 60_000;
+const SEARCH_CACHE_MAX = 500;
+const INVITE_CHANGES_PER_MIN = 9;
+const INVITE_LIMIT_TITLE = 'Too many invite changes';
+const INVITE_LIMIT_TEXT = "Yapin' allows 10 invite changes a minute. Try again in a minute.";
 
 const enc = encodeURIComponent;
 const ids = (v) => [...new Set([].concat(v ?? []).filter(Boolean).map(String))];
 const sleepFor = (ms) => new Promise((r) => { const t = setTimeout(r, ms); t.unref?.(); });
+const has = (bot, name) => typeof bot?.[name] === 'function';
+const startsWithName = (m, q) => [m?.username, m?.display_name, m?.nickname].some((n) => n && String(n).toLowerCase().startsWith(q));
 
 export function classify(e) {
   const raw = String(e?.message || '');
@@ -27,6 +35,11 @@ const OFF_BODY = "This isn't on for this server yet. Yapin' is still testing it,
 export function createYapinApi({ bot, caps, cache = null, log = null, now = () => Date.now(), sleep = sleepFor } = {}) {
   const reactionCalls = [];
   const threadTimes = new Map();
+  const searchCache = new Map();
+  const searchInflight = new Map();
+  const searchCalls = [];
+  let searchBlockedUntil = 0;
+  const inviteCalls = [];
 
   function problem(e, { sid = null, cap = null, action, perm } = {}) {
     const reason = classify(e);
@@ -45,8 +58,9 @@ export function createYapinApi({ bot, caps, cache = null, log = null, now = () =
     const users = ids(userIds).slice(0, MAX_CHANNEL_USERS);
     if (known(serverId, 'private_create') !== false) {
       try {
-        const out = await bot.api('POST', `/servers/${serverId}/channels`, { name, kind, category_id: categoryId, private: true, role_ids: roles, user_ids: users });
-        const ch = out?.channel ?? null;
+        const ch = has(bot, 'createChannel')
+          ? (await bot.createChannel(serverId, name, { kind, categoryId, private: true, roleIds: roles, userIds: users })) ?? null
+          : (await bot.api('POST', `/servers/${serverId}/channels`, { name, kind, category_id: categoryId, private: true, role_ids: roles, user_ids: users }))?.channel ?? null;
         const listed = !users.length || (Array.isArray(ch?.user_ids) && users.every((u) => ch.user_ids.map(String).includes(u)));
         if (ch?.private && !listed) return finishPrivate(serverId, ch, roles, users);
         if (ch?.private) {
@@ -98,9 +112,11 @@ export function createYapinApi({ bot, caps, cache = null, log = null, now = () =
     if (users.length > MAX_CHANNEL_USERS) return { ok: false, reason: 'too_many', title: 'Too many people', body: `A channel can list up to ${MAX_CHANNEL_USERS} people. Use a role for bigger groups.` };
     if (known(serverId, 'channel_users') === false) return { ok: false, reason: 'off', title: "That isn't on here yet", body: OFF_BODY };
     try {
-      const out = await bot.api('PATCH', `/channels/${channelId}`, { user_ids: users });
+      const channel = has(bot, 'editChannel')
+        ? (await bot.editChannel(channelId, { userIds: users })) ?? null
+        : (await bot.api('PATCH', `/channels/${channelId}`, { user_ids: users }))?.channel ?? null;
       works(serverId, 'channel_users');
-      return { ok: true, channel: out?.channel ?? null, userIds: users };
+      return { ok: true, channel, userIds: users };
     } catch (e) {
       const r = classify(e);
       if (r === 'refused' && /user_ids|unknown field|not allowed/i.test(String(e?.message))) caps?.mark(serverId, 'channel_users', false, e?.message);
@@ -123,7 +139,9 @@ export function createYapinApi({ bot, caps, cache = null, log = null, now = () =
     threadTimes.set(key, recent);
     if (threadTimes.size > 5000) threadTimes.delete(threadTimes.keys().next().value);
     try {
-      const out = await bot.api('POST', `/channels/${channelId}/threads`, { name: title, content: first.slice(0, 2000), ...(messageId ? { message_id: messageId } : {}) });
+      const out = has(bot, 'createThread')
+        ? await bot.createThread(channelId, title, { content: first.slice(0, 2000), messageId: messageId || undefined })
+        : await bot.api('POST', `/channels/${channelId}/threads`, { name: title, content: first.slice(0, 2000), ...(messageId ? { message_id: messageId } : {}) });
       works(serverId, 'threads');
       return { ok: true, thread: out?.thread ?? out?.channel ?? null, message: out?.message ?? null };
     } catch (e) {
@@ -137,9 +155,11 @@ export function createYapinApi({ bot, caps, cache = null, log = null, now = () =
   async function listThreads(channelId, { serverId = null } = {}) {
     if (known(serverId, 'threads') === false) return { ok: false, reason: 'off', threads: [], title: "Threads aren't on here yet", body: OFF_BODY };
     try {
-      const out = await bot.api('GET', `/channels/${channelId}/threads`);
+      const threads = has(bot, 'threads')
+        ? await bot.threads(channelId)
+        : (await bot.api('GET', `/channels/${channelId}/threads`))?.threads;
       works(serverId, 'threads');
-      return { ok: true, threads: out?.threads ?? [] };
+      return { ok: true, threads: threads ?? [] };
     } catch (e) {
       return { ...problem(e, { sid: serverId, cap: 'threads', action: 'list the threads' }), threads: [] };
     }
@@ -149,7 +169,7 @@ export function createYapinApi({ bot, caps, cache = null, log = null, now = () =
     const body = {};
     for (const k of ['name', 'locked', 'archived']) if (changes[k] !== undefined) body[k] = k === 'name' ? String(changes[k]).slice(0, 100) : !!changes[k];
     try {
-      const out = await bot.api('PATCH', `/threads/${threadId}`, body);
+      const out = has(bot, 'editThread') ? await bot.editThread(threadId, body) : await bot.api('PATCH', `/threads/${threadId}`, body);
       works(serverId, 'threads');
       return { ok: true, thread: out?.thread ?? null };
     } catch (e) {
@@ -159,7 +179,8 @@ export function createYapinApi({ bot, caps, cache = null, log = null, now = () =
 
   async function deleteThread(threadId, { serverId = null } = {}) {
     try {
-      await bot.api('DELETE', `/threads/${threadId}`);
+      if (has(bot, 'deleteThread')) await bot.deleteThread(threadId);
+      else await bot.api('DELETE', `/threads/${threadId}`);
       works(serverId, 'threads');
       return { ok: true };
     } catch (e) {
@@ -200,7 +221,9 @@ export function createYapinApi({ bot, caps, cache = null, log = null, now = () =
           if (!rounds) return { ok: false, reason: 'limited', status: null, removed, rounds, title: 'Too many at once', body: REACTION_LIMIT_TEXT };
           break;
         }
-        const out = await bot.api('DELETE', path);
+        const out = has(bot, 'removeReactions')
+          ? await bot.removeReactions(channelId, messageId, { emoji: emoji || undefined, userId: emoji ? userId || undefined : undefined })
+          : await bot.api('DELETE', path);
         rounds++;
         removed += Number(out?.removed ?? out?.deleted ?? out?.count ?? 0) || 0;
         more = out?.more === true;
@@ -250,5 +273,106 @@ export function createYapinApi({ bot, caps, cache = null, log = null, now = () =
     }
   }
 
-  return { createPrivateChannel, setChannelUsers, createThread, listThreads, editThread, deleteThread, clearReactions, memberCounts, permissionsOf, reactionPath };
+  function searchSlot() {
+    if (now() < searchBlockedUntil) return false;
+    const cut = now() - 60_000;
+    while (searchCalls.length && searchCalls[0] <= cut) searchCalls.shift();
+    if (searchCalls.length >= SEARCH_CALLS_PER_MIN) return false;
+    searchCalls.push(now());
+    return true;
+  }
+
+  function keepSearch(key, members) {
+    searchCache.delete(key);
+    searchCache.set(key, { at: now(), members });
+    while (searchCache.size > SEARCH_CACHE_MAX) searchCache.delete(searchCache.keys().next().value);
+  }
+
+  async function searchMembers(serverId, query, { limit = 25 } = {}) {
+    const q = String(query ?? '').trim().replace(/^@/, '').slice(0, 32).trim();
+    const lim = Math.max(1, Math.min(100, Math.floor(Number(limit)) || 25));
+    if (!q || !serverId) return { ok: false, reason: 'empty', members: [] };
+    if (known(serverId, 'member_search') === false) return { ok: false, reason: 'off', members: [] };
+    const lq = q.toLowerCase();
+    const key = `${serverId}:${lq}:${lim}`;
+    const hit = searchCache.get(key);
+    if (hit && now() - hit.at < SEARCH_CACHE_MS) return { ok: true, members: hit.members };
+    if (searchInflight.has(key)) return searchInflight.get(key);
+    if (!searchSlot()) return { ok: false, reason: 'limited', members: [] };
+    const run = (async () => {
+      try {
+        const raw = has(bot, 'searchMembers')
+          ? await bot.searchMembers(serverId, q, { limit: lim })
+          : (await bot.api('GET', `/servers/${serverId}/members?query=${enc(q)}&limit=${lim}`))?.members;
+        const members = (Array.isArray(raw) ? raw : []).filter((m) => m?.id && startsWithName(m, lq)).slice(0, lim);
+        works(serverId, 'member_search');
+        keepSearch(key, members);
+        return { ok: true, members };
+      } catch (e) {
+        const r = classify(e);
+        if (r === 'off') {
+          caps?.mark(serverId, 'member_search', false, e?.message);
+          return { ok: false, reason: 'off', members: [] };
+        }
+        if (e?.status === 429) {
+          searchBlockedUntil = now() + (Number(e?.retryAfter) > 0 ? Number(e.retryAfter) : 60) * 1000;
+          return { ok: false, reason: 'limited', members: [] };
+        }
+        if (r === 'denied') return { ok: false, reason: 'denied', members: [] };
+        log?.debug?.('[yapin] member search failed', e?.message);
+        return { ok: false, reason: 'failed', members: [] };
+      }
+    })().finally(() => searchInflight.delete(key));
+    searchInflight.set(key, run);
+    return run;
+  }
+
+  function inviteSlot() {
+    const cut = now() - 60_000;
+    while (inviteCalls.length && inviteCalls[0] <= cut) inviteCalls.shift();
+    if (inviteCalls.length >= INVITE_CHANGES_PER_MIN) return false;
+    inviteCalls.push(now());
+    return true;
+  }
+
+  const inviteLimited = (status = null) => ({ ok: false, reason: 'limited', status, title: INVITE_LIMIT_TITLE, body: INVITE_LIMIT_TEXT });
+  const invitesOff = () => ({ ok: false, reason: 'off', status: null, title: "Invite links aren't on here yet", body: OFF_BODY });
+
+  async function createInvite(serverId) {
+    if (known(serverId, 'invite_create') === false) return invitesOff();
+    if (!inviteSlot()) return inviteLimited();
+    try {
+      const invite = has(bot, 'createInvite')
+        ? await bot.createInvite(serverId)
+        : (await bot.api('POST', `/servers/${serverId}/invites`))?.invite;
+      if (!invite?.code) return { ok: false, reason: 'failed', status: null, title: "I couldn't make an invite link", body: "Yapin' didn't send a link back. Try again in a moment." };
+      works(serverId, 'invite_create');
+      return { ok: true, invite };
+    } catch (e) {
+      if (e?.status === 429) return inviteLimited(429);
+      if (e?.status === 404 && !looksLikeFeatureOff(e)) {
+        caps?.mark(serverId, 'invite_create', false, e?.message);
+        return invitesOff();
+      }
+      return problem(e, { sid: serverId, cap: 'invite_create', action: 'make an invite link', perm: 'create_invite' });
+    }
+  }
+
+  async function deleteInvite(serverId, code) {
+    const c = String(code ?? '').trim();
+    if (!c) return { ok: false, reason: 'refused', status: null, title: 'Which invite?', body: 'Tell me the invite code to delete.' };
+    if (known(serverId, 'invite_create') === false) return invitesOff();
+    if (!inviteSlot()) return inviteLimited();
+    try {
+      if (has(bot, 'deleteInvite')) await bot.deleteInvite(serverId, c);
+      else await bot.api('DELETE', `/servers/${serverId}/invites/${enc(c)}`);
+      works(serverId, 'invite_create');
+      return { ok: true };
+    } catch (e) {
+      if (e?.status === 429) return inviteLimited(429);
+      return problem(e, { sid: serverId, cap: 'invite_create', action: 'delete that invite link', perm: 'manage_server' });
+    }
+  }
+
+  return { createPrivateChannel, setChannelUsers, createThread, listThreads, editThread, deleteThread, clearReactions, memberCounts, permissionsOf, reactionPath, searchMembers, createInvite, deleteInvite };
 }

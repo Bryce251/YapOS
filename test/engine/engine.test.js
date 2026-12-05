@@ -322,3 +322,71 @@ test('the second admin is opt-in and is a real admin who does not own anything',
   assert.equal(await h.engine.perms.isOwner(IDS.server, IDS.admin2), false);
   assert.equal(h.engine.isBotOwner(IDS.admin2), false);
 });
+
+test('new 1.6 events refresh the cached member and roles, after the apps have seen them', async () => {
+  const ids = IDS;
+  const h = await createHarness({ apps: [] });
+  const S = ids.server;
+  const U = ids.member;
+  assert.equal(await h.engine.perms.level(S, U), 'member');
+  const seenBefore = [];
+  h.bot.on('member_update', async () => { seenBefore.push((await h.engine.perms.member(S, U))?.roles?.slice()); });
+  const memberCalls = () => h.fake.callsTo('GET', new RegExp(`/members/${U}$`)).length;
+  const before = memberCalls();
+  await h.memberUpdate(U, { roles: [ids.roles.mod, ids.roles.member] });
+  assert.deepEqual(seenBefore, [[ids.roles.member]], 'handlers still see the member as it was');
+  assert.equal(memberCalls(), before, 'no fetch just to handle the event');
+  assert.equal(await h.engine.perms.level(S, U), 'mod', 'the next lookup sees the new roles');
+
+  h.fake.state.roles[S].find((r) => r.id === ids.roles.vip).perms = { ban_members: true };
+  await h.memberUpdate(U, { roles: [ids.roles.vip] });
+  assert.equal(await h.engine.perms.level(S, U), 'member', 'roles are still cached');
+  await h.roleEvent('update', { id: ids.roles.vip, perms: { ban_members: true } });
+  assert.equal(await h.engine.perms.level(S, U), 'mod', 'a role event drops the cached roles');
+
+  await h.engine.perms.member(S, ids.member2);
+  const m2 = () => h.fake.callsTo('GET', new RegExp(`/members/${ids.member2}$`)).length;
+  const n = m2();
+  await h.banEvent(ids.member2);
+  await h.engine.perms.member(S, ids.member2);
+  assert.equal(m2(), n + 1, 'a ban drops the cached member');
+});
+
+test('the harness event helpers send the shapes Yapin\' 1.6 sends', async () => {
+  const ids = IDS;
+  const h = await createHarness({ apps: [] });
+  const S = ids.server;
+  const got = [];
+  for (const name of ['member_update', 'role_create', 'role_update', 'role_delete', 'ban_add', 'ban_remove', 'channel_delete', 'custom_thing']) h.bot.on(name, (ev) => { got.push(ev); });
+
+  await h.memberUpdate(ids.member, { nickname: 'Sammy' });
+  assert.deepEqual({ ...got[0] }, { server_id: S, user_id: ids.member, nickname: 'Sammy', roles: [ids.roles.member], type: 'member_update', event: 'member_update' });
+  assert.equal(h.fake.memberOf(S, ids.member).nickname, 'Sammy');
+
+  await h.roleEvent('create', { id: 'r-new', name: 'Fresh' });
+  assert.equal(got[1].event, 'role_create');
+  assert.equal(got[1].role.name, 'Fresh');
+  assert.ok(h.fake.state.roles[S].some((r) => r.id === 'r-new'));
+  await h.roleEvent('update', { id: 'r-new', name: 'Fresher' });
+  assert.equal(h.fake.state.roles[S].find((r) => r.id === 'r-new').name, 'Fresher');
+  await h.roleEvent('delete', { id: 'r-new' });
+  assert.equal(got[3].role.name, 'Fresher', 'the deleted role keeps its name');
+  assert.equal(h.fake.state.roles[S].some((r) => r.id === 'r-new'), false);
+
+  await h.banEvent(ids.member2);
+  assert.deepEqual({ ...got[4] }, { server_id: S, user_id: ids.member2, username: 'riley', type: 'ban_add', event: 'ban_add' });
+  await h.banEvent(ids.member2, { removed: true });
+  assert.equal(got[5].event, 'ban_remove');
+
+  await h.channelDeleted(ids.channels.news);
+  assert.equal(got[6].event, 'channel_delete');
+  assert.equal(got[6].type, 'text', 'a channel event keeps its own type');
+  assert.equal(got[6].id, ids.channels.news);
+  assert.equal(got[6].name, 'announcements');
+  assert.equal(h.fake.channelById(ids.channels.news), null);
+
+  await h.event('custom_thing', { x: 1 });
+  assert.equal(got[7].server_id, S, 'h.event fills in the server');
+  await h.memberUpdate(ids.member, { roles: [], lateBy: 5 * 60_000 });
+  assert.equal(got[8].yaposLate, true);
+});

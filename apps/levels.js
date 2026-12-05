@@ -4,6 +4,7 @@ import { customId } from '../engine/router.js';
 import { tokenize, didYouMean, fillTemplate, clip, normalizeName, parseBool, channelId as channelMention, roleId as roleMention } from '../engine/parse.js';
 import { permName, explain, friendly } from '../engine/errors.js';
 import { avatarUrl } from '../engine/links.js';
+import { eventTime } from '../engine/freshness.js';
 import { accept, reject, boolField, channelById, roleById, idList, plainObject } from '../engine/dashboard.js';
 import { globalConfig, patchGlobalConfig, globalDoc, mutateGlobal, mergeOnce, canGiveCurrency, addSeason, seasonBoard, seasonScore, seasonBadges, seasonBadgeText, seasonName, rollSeason, CURRENCY, GIFT_BADGES, customBadges, customBadgeInfo, isCustomBadge, onBoards, hiddenFromBoards, BOARD_HIDDEN_TEXT } from '../engine/global.js';
 
@@ -33,6 +34,12 @@ const PARTY_LOOKUP_MS = 1500;
 const PARTY_BADGES_SHOWN = 4;
 const SEASON_BADGES_SHOWN = 3;
 const SEASON_JOB = 'seasonend';
+const RESTORE_MAX = 3;
+const RESTORE_WINDOW_MS = 3600_000;
+const RESTORE_PER_EVENT = 3;
+const RESTORE_KEYS_MAX = 5000;
+const SELF_REMOVE_MS = 120_000;
+const AUDIT_WINDOW_MS = 60_000;
 export const PARTY_GAMES = Object.freeze({
   trivia: '🧠 Trivia', draw: '🎨 Draw & Guess', chain: '🔗 Word Chain', wyr: '🤔 Would You Rather', odd: '🕵️ Odd One Out',
   telephone: '☎️ Draw Telephone', scramble: '🔀 Scramble Race', hive: '🐝 Letter Hive', emoji: '🧩 Emoji Decode',
@@ -112,7 +119,7 @@ const states = new WeakMap();
 function stateOf(engine) {
   let s = states.get(engine);
   if (!s) {
-    s = { lastXp: new Map(), pendingMsgs: new Map(), sessions: new Map(), closed: new Map(), voiceCache: new Map(), avatars: new Map(), names: new Map(), logged: new Set(), seen: 0 };
+    s = { lastXp: new Map(), pendingMsgs: new Map(), sessions: new Map(), closed: new Map(), voiceCache: new Map(), avatars: new Map(), names: new Map(), logged: new Set(), restores: new Map(), usedAudit: new Set(), seen: 0 };
     states.set(engine, s);
   }
   return s;
@@ -210,16 +217,22 @@ function rewardList(cfg) {
   return Object.entries(cfg.rewards || {}).map(([l, r]) => ({ level: Number(l), roleId: r })).filter((x) => Number.isInteger(x.level) && x.roleId).sort((a, b) => a.level - b.level);
 }
 
+export function wantedRewards(cfg, level) {
+  const earned = rewardList(cfg || {}).filter((r) => r.level <= level);
+  if (!earned.length) return { earned, wanted: [], top: null };
+  const top = earned[earned.length - 1];
+  const wanted = cfg.stackRewards !== false ? [...new Set(earned.map((r) => r.roleId))] : [top.roleId];
+  return { earned, wanted, top };
+}
+
 async function grantRewards(engine, sid, uid, level) {
   const cfg = cfgOf(engine, sid);
-  const earned = rewardList(cfg).filter((r) => r.level <= level);
+  const { earned, wanted, top } = wantedRewards(cfg, level);
   if (!earned.length) return { added: [], removed: [] };
   const member = await engine.bot.member(sid, uid).catch(() => null);
   if (!member) return { added: [], removed: [] };
   const have = new Set(member.roles || []);
   const stack = cfg.stackRewards !== false;
-  const top = earned[earned.length - 1];
-  const wanted = stack ? [...new Set(earned.map((r) => r.roleId))] : [top.roleId];
   const drop = stack ? [] : [...new Set(earned.slice(0, -1).map((r) => r.roleId))].filter((r) => r !== top.roleId && have.has(r));
   const added = [];
   const removed = [];
@@ -539,6 +552,75 @@ async function onMemberJoin(ctx, ev) {
     await grantRewards(engine, sid, uid, level);
   } catch (e) {
     engine.log.debug('[levels] rewards on join failed', e?.message);
+  }
+}
+
+async function restoreReward(engine, sid, uid, rid) {
+  const check = await engine.perms.canManageRole(sid, rid).catch(() => ({ ok: false }));
+  if (!check.ok) return false;
+  if (check.role && staffPerms(check.role).length) return false;
+  try {
+    await engine.bot.addRole(sid, uid, rid);
+  } catch (e) {
+    engine.log.debug('[levels] giving a reward back failed', e?.message);
+    return false;
+  }
+  engine.perms.invalidateKey?.(`m:${sid}:${uid}`);
+  return true;
+}
+
+function useAuditEntry(engine, key, entry) {
+  const st = stateOf(engine);
+  const id = entry.id !== null && entry.id !== undefined ? `id:${entry.id}` : `${key}:${entry.at}`;
+  if (st.usedAudit.has(id)) return false;
+  st.usedAudit.add(id);
+  while (st.usedAudit.size > RESTORE_KEYS_MAX) st.usedAudit.delete(st.usedAudit.values().next().value);
+  return true;
+}
+
+function restoreAllowed(engine, key, at) {
+  const st = stateOf(engine);
+  const times = (st.restores.get(key) || []).filter((t) => at - t < RESTORE_WINDOW_MS);
+  if (times.length >= RESTORE_MAX) {
+    st.restores.set(key, times);
+    return false;
+  }
+  times.push(at);
+  st.restores.delete(key);
+  st.restores.set(key, times);
+  while (st.restores.size > RESTORE_KEYS_MAX) st.restores.delete(st.restores.keys().next().value);
+  return true;
+}
+
+async function onMemberUpdate(ctx, ev) {
+  const { engine } = ctx;
+  const sid = ev?.server_id;
+  const uid = ev?.user_id;
+  if (!sid || !uid || uid === botId(engine) || ev.yaposLate || !Array.isArray(ev.roles)) return;
+  if (!engine.audit?.find) return;
+  const u = readUser(engine, uid);
+  const level = Number.isInteger(u.level) && u.level > 0 ? u.level : levelFor(u.xp);
+  if (!level) return;
+  const { wanted } = wantedRewards(cfgOf(engine, sid), level);
+  if (!wanted.length) return;
+  const have = new Set(ev.roles.map(String));
+  const missing = wanted.filter((rid) => !have.has(rid)).slice(0, RESTORE_PER_EVENT);
+  if (!missing.length) return;
+  const at = eventTime(ev) ?? Date.now();
+  for (const rid of missing) {
+    if (engine.selfActions?.recent?.(sid, 'role_remove', { targetId: uid, roleId: rid, withinMs: SELF_REMOVE_MS })) continue;
+    const r = await Promise.resolve().then(() => engine.audit.find(sid, { kind: 'role_remove', targetId: uid, roleId: rid, at, windowMs: AUDIT_WINDOW_MS })).catch(() => null);
+    if (!r?.ok || !r.entry || r.ambiguous) continue;
+    if (r.entry.actorId !== null && r.entry.actorId !== undefined) continue;
+    const key = `${sid}:${uid}:${rid}`;
+    if (!useAuditEntry(engine, key, r.entry)) continue;
+    if (!restoreAllowed(engine, key, Date.now())) {
+      const roles = await engine.perms.roles(sid).catch(() => []);
+      const roleName = roles.find((x) => x.id === rid)?.name || 'a reward role';
+      await logProblem(engine, sid, `loop:${uid}:${rid}`, `Something keeps taking **@${roleName}** away from ${await nameOf(engine, sid, uid)}, so I stopped giving it back.`);
+      continue;
+    }
+    if (await restoreReward(engine, sid, uid, rid)) engine.log.info(`[levels] gave a level reward back in server ${sid} after Yapin' took it away`);
   }
 }
 
@@ -1468,6 +1550,7 @@ export const { setup, teardown, check } = defineApp({
   events: {
     message: onMessage,
     member_join: onMemberJoin,
+    member_update: onMemberUpdate,
     voice_join: onVoiceJoin,
     voice_leave: onVoiceLeave,
   },
@@ -1575,6 +1658,7 @@ export const { setup, teardown, check } = defineApp({
     'Leveling up can give reward roles: /levels reward 10 @Regular. Bots, commands and very short messages earn nothing.',
     'Seasons: XP earned this month counts toward the season board (/leaderboard season). The top 10 at month end keep a badge on /rank. Levels never reset.',
     'YapOS Party games give a little XP too, toward the same level.',
+    "If Yapin' itself takes a reward role away (not a person), I give it back. If a moderator or another bot removes it, I leave it alone. This needs Yapin's audit log, which is still in testing.",
     'Typed settings: /levels channel #level-ups | here | dm | off · /levels noxp #channel · /levels rate 1.5 · /levels set @sam 12 · /levels reset @sam',
   ],
 

@@ -1,4 +1,4 @@
-import { tokenize, authorName, resolveUser, resolveRole, resolveChannel, didYouMean } from './parse.js';
+import { tokenize, authorName, resolveUser, resolveRole, resolveChannel, didYouMean, userId as mentionedUserId } from './parse.js';
 import { explain, friendly, looksLikeFeatureOff } from './errors.js';
 import { dialog, v2ToEmbed, row, button } from './ui.js';
 
@@ -26,6 +26,8 @@ export function ephemeralRefused(e) {
 const badComponent = (e) => /custom_id|duplicate|too long|characters|label/i.test(String(e?.message || ''));
 const replyExpired = (e) => e?.status === 404 || e?.status === 410 || (e?.status === 400 && /expir|too old|no longer|15 min/i.test(String(e?.message || '')));
 const replyIdOf = (out) => out?.reply_id ?? out?.reply?.id ?? out?.ephemeral?.id ?? null;
+const nameQuery = (token) => String(token ?? '').trim().replace(/^@/, '').trim();
+const namedExactly = (m, lq) => !!m && [m.username, m.display_name, m.nickname].some((n) => n && String(n).toLowerCase() === lq);
 
 export function createEphemeralTracker({ now = () => Date.now(), max = 2000 } = {}) {
   const seen = new Map();
@@ -117,7 +119,37 @@ export function createContext(engine, source, { app = null, kind, args, values }
     async members() { return engine.cache.members(serverId); },
     async roles() { return perms.roles(serverId); },
     async channels(kindFilter) { const all = await engine.cache.channels(serverId); return kindFilter ? all.filter((c) => c.type === kindFilter) : all; },
-    async findUser(token) { return resolveUser(token, await ctx.members()); },
+    async findUser(token) {
+      const local = resolveUser(token, await ctx.members());
+      if (mentionedUserId(token)) return local;
+      const q = nameQuery(token);
+      if (!q || !serverId) return local;
+      const lq = q.toLowerCase();
+      if (namedExactly(local, lq)) return local;
+      let r = null;
+      try { r = await engine.yapin?.searchMembers?.(serverId, q, { limit: 25 }); } catch { r = null; }
+      if (!r?.ok || !r.members?.length) return local;
+      return r.members.find((m) => namedExactly(m, lq)) || (local?.id ? r.members.find((m) => m.id === local.id) : null) || r.members[0];
+    },
+    async userSuggestions(token, { limit = 3 } = {}) {
+      try {
+        const q = nameQuery(token);
+        const max = Math.max(1, Math.floor(Number(limit)) || 3);
+        if (!q || mentionedUserId(q)) return [];
+        const tags = (list) => [...new Set(list.map((m) => m?.username).filter(Boolean).map((u) => `@${u}`))].slice(0, max);
+        if (serverId && engine.yapin?.searchMembers) {
+          const r = await engine.yapin.searchMembers(serverId, q, { limit: 25 });
+          if (r?.ok && r.members?.length) return tags(r.members);
+        }
+        if (!serverId) return [];
+        const members = (await ctx.members()) || [];
+        const names = members.flatMap((m) => [m.username, m.display_name]).filter(Boolean);
+        const close = didYouMean(q, names, { limit: max * 2 });
+        return tags(close.map((n) => members.find((m) => m.username === n || m.display_name === n)));
+      } catch {
+        return [];
+      }
+    },
     async findRole(token) { return resolveRole(token, await ctx.roles()); },
     async findChannel(token, kindFilter = 'text') {
       const raw = String(token ?? '').replace(/[​-‍﻿]/g, '').trim();
@@ -224,6 +256,16 @@ export function createContext(engine, source, { app = null, kind, args, values }
         return source.update(changes);
       }
       return ctx.reply(p);
+    },
+
+    typing(fn, { maxMs } = {}) {
+      const t = engine.typing;
+      if (typeof fn === 'function') {
+        if (!channelId || !t) return Promise.resolve().then(fn);
+        return t.during(channelId, fn, { serverId, maxMs });
+      }
+      if (!channelId || !t) return () => {};
+      return t.start(channelId, { serverId, maxMs });
     },
 
     async ack() { answered = true; if (isInteraction || isCommandEvent) return source.ack(); return null; },

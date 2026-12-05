@@ -185,10 +185,22 @@ test('without nonce support the budget sends the old way and remembers', async (
   const m = await budget.send({ serverId: S, channelId: G, content: 'first' });
   assert.equal(m.content, 'first');
   assert.equal(h.engine.caps.state(S, 'nonce'), false);
+  const posts = h.fake.callsTo('POST', /\/messages$/);
+  assert.equal(posts.length, 2);
+  assert.match(posts[0].body.nonce, /^[A-Za-z0-9_-]{8,64}$/);
+  assert.equal(posts[1].body.nonce, undefined, 'the retry left the refused nonce out');
+  assert.equal(h.sent(G).length, 1);
+});
+
+test('once the budget stops adding nonces, later sends go through the SDK, which adds its own', async () => {
+  const h = await createHarness({ loadApps: false, features: { nonce: false } });
+  const budget = createBudget({ bot: h.bot, caps: h.engine.caps, retryDelays: [5] });
+  await budget.send({ serverId: S, channelId: G, content: 'first' });
+  h.fake.features.nonce = true;
   await budget.send({ serverId: S, channelId: G, content: 'second' });
   const posts = h.fake.callsTo('POST', /\/messages$/);
   assert.equal(posts.length, 3);
-  assert.equal(posts[2].body.nonce, undefined);
+  assert.match(posts[2].body.nonce, /^[A-Za-z0-9_-]{8,64}$/);
   assert.equal(h.sent(G).length, 2);
 });
 
@@ -428,7 +440,7 @@ test('createPrivateChannel does not trust a private channel that lost its people
       if (m === 'PATCH') return { channel: { id: 'c9', private: true, user_ids: body.user_ids } };
       return {};
     },
-    editChannel: async (id) => ({ id, private: true }),
+    editChannel: async (id, changes = {}) => (changes.userIds ? (await bot.api('PATCH', `/channels/${id}`, { user_ids: changes.userIds })).channel : { id, private: true }),
   };
   const marks = {};
   const caps = { state: (sid, k) => marks[k] ?? null, mark: (sid, k, v) => { marks[k] = v; } };

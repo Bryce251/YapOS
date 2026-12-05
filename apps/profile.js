@@ -198,6 +198,17 @@ async function showProfile(ctx, query = '', how = 'reply') {
   if (!target) return ctx.warn("I couldn't find them", `Nobody here matches **${clip(plainName(query), 40) || 'that'}**. Try a mention, like \`/profile @sam\`.`);
   if (target.id === engine.bot.me?.id) return ctx.info("I don't have a profile", "Bots don't level up or play Party games. Try `/profile` on yourself!");
   const self = target.id === ctx.userId;
+  const build = () => profileReply(ctx, target, self, how);
+  const drawn = how === 'reply' && canSendCard(engine, ctx.serverId) ? await whileTyping(ctx, build) : await build();
+  return drawn.sent ? drawn.out : ctx[how](drawn.embedOnly);
+}
+
+function whileTyping(ctx, fn, opts = {}) {
+  return typeof ctx?.typing === 'function' ? ctx.typing(fn, opts) : fn();
+}
+
+async function profileReply(ctx, target, self, how) {
+  const { engine } = ctx;
   const [party, avatar] = await Promise.all([
     withTimeout(partyOf(engine, target.id), AVATAR_MS),
     canSendCard(engine, ctx.serverId) ? withTimeout(fetchAvatar(engine, target), AVATAR_MS) : Promise.resolve(null),
@@ -219,14 +230,14 @@ async function showProfile(ctx, query = '', how = 'reply') {
         const special = badgeNotes(data.party?.badges).map((n) => `\n-# ${n}`).join('');
         const out = await ctx.reply({ content: `${ICON} **${clip(view.name, 80)}**${special}`, files: [{ name: 'profile.png', data: png }], components });
         if (engine.caps.state(ctx.serverId, 'files') !== true) engine.caps.mark(ctx.serverId, 'files', true);
-        return out;
+        return { sent: true, out };
       } catch (e) {
         engine.log.debug('[profile] sending the card picture failed', e?.message);
         if (looksLikeFeatureOff(e)) engine.caps.mark(ctx.serverId, 'files', false, e?.message);
       }
     }
   }
-  return ctx[how](embedOnly);
+  return { sent: false, embedOnly };
 }
 
 async function privacyCommand(ctx, rest) {
