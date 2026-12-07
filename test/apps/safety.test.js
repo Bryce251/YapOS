@@ -636,11 +636,11 @@ test('safety: the daily summary at 09:00 New York covers the day before, once', 
   const text = dms(h)[0].content;
   const lines = text.split('\n');
   assert.equal(lines[0], '📋 Community helper activity for Thursday, Dec 3 (America/New_York)');
-  assert.equal(lines[1], `<@${IDS.member2}> Riley: 0 messages, 25 voice min`, 'ranked by messages plus voice minutes');
-  assert.equal(lines[2], `<@${IDS.member}> sam: 3 messages, 0 voice min`);
-  assert.equal(lines[3], `<@${IDS.admin}> Alex: 0 messages, 0 voice min`);
-  assert.equal(lines[4], '🏆 Most messages: sam (3) · Most voice: Riley (25 min)');
-  assert.equal(lines[5], '💤 Inactive 3+ days: Alex (no activity seen since tracking began) (new)');
+  assert.equal(lines[1], `<@${IDS.member2}>: 0 messages, 25 voice min`, 'ranked by messages plus voice minutes');
+  assert.equal(lines[2], `<@${IDS.member}>: 3 messages, 0 voice min`);
+  assert.equal(lines[3], `<@${IDS.admin}>: 0 messages, 0 voice min`);
+  assert.equal(lines[4], `🏆 Most messages: <@${IDS.member}> (3) · Most voice: <@${IDS.member2}> (25 min)`);
+  assert.equal(lines[5], `💤 Inactive 3+ days: <@${IDS.admin}> (no activity seen since tracking began) (new)`);
   assert.equal(lines[6], 'Charts: https://yapos.dev/safety/helpers');
   assert.equal(dms(h, IDS.owner).length, 0);
   await h.advance(2 * HOUR);
@@ -650,8 +650,8 @@ test('safety: the daily summary at 09:00 New York covers the day before, once', 
   await settle();
   assert.equal(dms(h).length, 2);
   assert.match(dms(h)[1].content, /for Friday, Dec 4/);
-  assert.match(dms(h)[1].content, new RegExp(`<@${IDS.member}> sam: 1 message, 0 voice min`));
-  assert.match(dms(h)[1].content, /Alex \(no activity seen since tracking began\)(?! \(new\))/);
+  assert.match(dms(h)[1].content, new RegExp(`<@${IDS.member}>: 1 message, 0 voice min`));
+  assert.match(dms(h)[1].content, new RegExp(`<@${IDS.admin}> \\(no activity seen since tracking began\\)(?! \\(new\\))`));
 });
 
 test('safety: a summary missed while the bot was off goes out late, once', async () => {
@@ -680,8 +680,8 @@ test('safety: inactive helpers are named with their days, and changing the time 
   h.clock.t = Date.parse('2026-12-04T10:00:00Z');
   await h.message('hi', { user: IDS.member2 });
   const r = await svc(h).summaryNow();
-  assert.match(r.content, /💤 Inactive 2\+ days: sam \(2 days\) \(new\)/);
-  assert.ok(!/riley \(/.test(r.content.split('\n').find((l) => l.startsWith('💤'))));
+  assert.match(r.content, new RegExp(`💤 Inactive 2\\+ days: <@${IDS.member}> \\(2 days\\) \\(new\\)`));
+  assert.ok(!r.content.split('\n').find((l) => l.startsWith('💤')).includes(`<@${IDS.member2}>`));
   svc(h).applyConfig(config({ helpers: { hq: S, ids: [IDS.member, IDS.member2], time: '18:30', tz: 'Europe/London' } }));
   const jobs = h.engine.scheduler.list({ kind: 'safety.summary' });
   assert.equal(jobs.length, 1);

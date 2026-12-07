@@ -969,10 +969,10 @@ export function summaryData(s, t) {
 }
 
 export function summaryText(base, data, names, { inactiveDays = 3, before = [] } = {}) {
-  const name = (uid) => lineName(names.get(uid), 'Unknown');
+  const name = (uid) => `<@${uid}>`;
   const lines = [`📋 Community helper activity for ${data.day} (${data.tz})`];
   const ranked = [...data.rows].sort((a, b) => b.messages + b.voiceMinutes - (a.messages + a.voiceMinutes) || a.id.localeCompare(b.id));
-  for (const r of ranked.slice(0, L.summaryLines)) lines.push(`<@${r.id}> ${name(r.id)}: ${r.messages} message${r.messages === 1 ? '' : 's'}, ${r.voiceMinutes} voice min`);
+  for (const r of ranked.slice(0, L.summaryLines)) lines.push(`${name(r.id)}: ${r.messages} message${r.messages === 1 ? '' : 's'}, ${r.voiceMinutes} voice min`);
   if (ranked.length > L.summaryLines) lines.push(`${ranked.length - L.summaryLines} more on the site.`);
   const topM = ranked.filter((r) => r.messages > 0).sort((a, b) => b.messages - a.messages)[0];
   const topV = ranked.filter((r) => r.voiceMinutes > 0).sort((a, b) => b.voiceMinutes - a.voiceMinutes)[0];
