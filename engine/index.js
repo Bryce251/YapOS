@@ -52,6 +52,80 @@ export function detectChannels(channels) {
   return found;
 }
 
+export const LANE_CAP = 16;
+
+export function laneKey(ev) {
+  const d = ev?.data || {};
+  if (d.server_id) return String(d.server_id);
+  const who = d.author_id ?? (d.author && typeof d.author === 'object' ? d.author.id : null) ?? d.user_id ?? null;
+  return who ? `dm:${who}` : 'global';
+}
+
+export function createLanes({ run, fail = () => {}, cap = LANE_CAP, log = null, keyOf = laneKey } = {}) {
+  const lanes = new Map();
+  const slotWaiters = [];
+  const idleWaiters = [];
+  let running = 0;
+  let queued = 0;
+  let waiting = 0;
+  let warnedAt = 0;
+
+  const wakeIdle = () => {
+    if (lanes.size || waiting) return;
+    for (const r of idleWaiters.splice(0)) r();
+  };
+
+  async function drain(key, lane) {
+    while (lane.queue.length) {
+      const ev = lane.queue.shift();
+      try {
+        await run(ev);
+      } catch (e) {
+        try { await fail(e); } catch (e2) { log?.error?.('[events]', e2); }
+      }
+      queued--;
+    }
+    lanes.delete(key);
+    running--;
+    for (const r of slotWaiters.splice(0)) r();
+    wakeIdle();
+  }
+
+  async function dispatch(ev) {
+    let key = 'global';
+    try { key = keyOf(ev); } catch { key = 'global'; }
+    for (;;) {
+      const lane = lanes.get(key);
+      if (lane) { lane.queue.push(ev); queued++; return; }
+      if (running < cap) break;
+      if (Date.now() - warnedAt > 60_000) {
+        warnedAt = Date.now();
+        log?.warn?.(`Busy: ${running} servers are being handled at once, so new events wait for a free slot.`);
+      }
+      waiting++;
+      await new Promise((r) => slotWaiters.push(r));
+      waiting--;
+    }
+    const lane = { queue: [ev] };
+    lanes.set(key, lane);
+    running++;
+    queued++;
+    void drain(key, lane);
+  }
+  dispatch.yaposFresh = true;
+  dispatch.yaposPrefixes = true;
+
+  return {
+    dispatch,
+    idle: () => (lanes.size || waiting ? new Promise((r) => idleWaiters.push(r)) : Promise.resolve()),
+    get size() { return queued; },
+    get lanes() { return lanes.size; },
+    get running() { return running; },
+    get waiting() { return waiting; },
+    cap,
+  };
+}
+
 export function createEngine({ bot, config = {}, store = createMemoryStore(), log = createLogger(), appsDir = path.join(ROOT, 'apps'), freshness: freshnessOptions = {}, scheduler: schedulerOptions = {}, audit: auditOptions = {}, typing: typingOptions = {} } = {}) {
   const selfActions = createSelfActions();
   selfActions.install(bot);
@@ -72,12 +146,31 @@ export function createEngine({ bot, config = {}, store = createMemoryStore(), lo
   const stats = { events: 0, commands: 0, interactions: 0, errors: 0, lastLatencyMs: null };
 
   const listCache = new Map();
-  const cachedList = async (key, ttl, fn) => {
+  const cachedList = (key, ttl, fn) => {
     const hit = listCache.get(key);
-    if (hit && Date.now() - hit.at < ttl) return hit.value;
-    const value = await fn();
-    listCache.set(key, { at: Date.now(), value });
-    return value;
+    if (hit?.p) return hit.p;
+    if (hit && Date.now() - hit.at < ttl) return Promise.resolve(hit.value);
+    const p = (async () => fn())().then(
+      (value) => { if (listCache.get(key)?.p === p) listCache.set(key, { at: Date.now(), value }); return value; },
+      (e) => { if (listCache.get(key)?.p === p) listCache.delete(key); throw e; },
+    );
+    listCache.set(key, { p });
+    return p;
+  };
+  const forgetServer = (sid) => {
+    if (!sid) return;
+    for (const k of [...listCache.keys()]) if (k.endsWith(`:${sid}`)) listCache.delete(k);
+    perms.invalidateKey(`s:${sid}`);
+    perms.invalidateKey(`r:${sid}`);
+    perms.invalidate(`m:${sid}:`);
+  };
+  const forgetMember = (ev) => {
+    const sid = ev?.server_id;
+    if (!sid) return;
+    const uid = ev.user_id ?? ev.member?.id ?? ev.id ?? null;
+    listCache.delete(`m:${sid}`);
+    perms.invalidateKey(`s:${sid}`);
+    if (uid) perms.invalidateKey(`m:${sid}:${uid}`);
   };
   const cache = {
     async members(sid) {
@@ -93,8 +186,12 @@ export function createEngine({ bot, config = {}, store = createMemoryStore(), lo
         return all;
       });
     },
+    peekMembers(sid) {
+      const hit = listCache.get(`m:${sid}`);
+      return hit && !hit.p && Date.now() - hit.at < 120_000 ? hit.value : null;
+    },
     channels: (sid) => cachedList(`c:${sid}`, 60_000, async () => (await bot.channels(sid)) || []),
-    invalidate(sid) { for (const k of [...listCache.keys()]) if (k.endsWith(`:${sid}`)) listCache.delete(k); perms.invalidate(); },
+    invalidate: forgetServer,
   };
 
   const engine = {
@@ -129,33 +226,45 @@ export function createEngine({ bot, config = {}, store = createMemoryStore(), lo
       if (ctx.source.ack && !ctx.answered) {
         await ctx.ephemeral({ embeds: [dialog.info(title, `Let's do this in chat. I'll ask ${fields.length} question${fields.length === 1 ? '' : 's'}; type **cancel** to stop.`)] }).catch(() => {});
       }
-      const values = {};
-      for (const f of fields) {
-        const q = `**${f.label}**${f.required === false ? ' (or type **skip**)' : ''}${f.placeholder ? `\n-# e.g. ${f.placeholder}` : ''}`;
-        await budget.send({ serverId: ctx.serverId, channelId: ctx.channelId, content: `<@${ctx.userId}> ${q}`, priority: 'high' });
-        const r = await prompts.ask(ctx.channelId, ctx.userId);
-        if (r.cancelled || r.timedOut) {
-          await budget.send({ serverId: ctx.serverId, channelId: ctx.channelId, content: r.timedOut ? 'Form timed out. Run the command again when you are ready.' : 'Canceled.', priority: 'high' });
-          return 'cancelled';
+      let formCtx = null;
+      const runForm = async () => {
+        const values = {};
+        for (const f of fields) {
+          const q = `**${f.label}**${f.required === false ? ' (or type **skip**)' : ''}${f.placeholder ? `\n-# e.g. ${f.placeholder}` : ''}`;
+          const wait = prompts.ask(ctx.channelId, ctx.userId);
+          try {
+            await budget.send({ serverId: ctx.serverId, channelId: ctx.channelId, content: `<@${ctx.userId}> ${q}`, priority: 'high' });
+          } catch (e) {
+            prompts.offer({ channel_id: ctx.channelId, author_id: ctx.userId, content: 'cancel' });
+            throw e;
+          }
+          const r = await wait;
+          if (r.cancelled || r.timedOut) {
+            if (!r.replaced) await budget.send({ serverId: ctx.serverId, channelId: ctx.channelId, content: r.timedOut ? 'Form timed out. Run the command again when you are ready.' : 'Canceled.', priority: 'high' });
+            return;
+          }
+          values[f.id] = f.required === false && /^skip$/i.test(r.text) ? '' : r.text.slice(0, f.max || 4000);
         }
-        values[f.id] = f.required === false && /^skip$/i.test(r.text) ? '' : r.text.slice(0, f.max || 4000);
-      }
-      const h = engine.router.handlers.get(`${ctx.app}:${action}`);
-      if (!h) throw new Error(`No handler ${ctx.app}:${action} for chat form`);
-      const source = { server_id: ctx.serverId, channel_id: ctx.channelId, user_id: ctx.userId, username: ctx.username, values, ...(ctx.serverId ? {} : { dm: true, reply: (content, o = {}) => budget.send({ channelId: ctx.channelId, content, opts: { embeds: o.embeds, components: o.components, files: o.files }, priority: 'high' }) }) };
-      const formArgs = [].concat(args ?? []).map((a) => String(a ?? ''));
-      const formCtx = createContext(engine, source, { app: ctx.app, kind: 'modal_submit', values, args: formArgs });
-      if (ctx.serverId && !settings.isEnabled(ctx.serverId, ctx.app)) {
-        const meta = apps.get(ctx.app)?.meta;
-        await formCtx.warn(`${meta?.name || ctx.app} isn't installed here`, 'An admin can install it with **/apps**.');
-        return 'chat';
-      }
-      if (h.perm && ctx.serverId) await perms.require(ctx.serverId, ctx.userId, h.perm);
-      if (h.owner && ctx.userId !== formArgs[h.ownerArg ?? 0]) {
-        await formCtx.ephemeral({ embeds: [dialog.denied(null, { title: 'Not your form', body: 'Run the command yourself to get your own.' })] });
-        return 'chat';
-      }
-      await h.run(formCtx);
+        const h = engine.router.handlers.get(`${ctx.app}:${action}`);
+        if (!h) throw new Error(`No handler ${ctx.app}:${action} for chat form`);
+        const source = { server_id: ctx.serverId, channel_id: ctx.channelId, user_id: ctx.userId, username: ctx.username, values, ...(ctx.serverId ? {} : { dm: true, reply: (content, o = {}) => budget.send({ channelId: ctx.channelId, content, opts: { embeds: o.embeds, components: o.components, files: o.files }, priority: 'high' }) }) };
+        const formArgs = [].concat(args ?? []).map((a) => String(a ?? ''));
+        formCtx = createContext(engine, source, { app: ctx.app, kind: 'modal_submit', values, args: formArgs });
+        if (ctx.serverId && !settings.isEnabled(ctx.serverId, ctx.app)) {
+          const meta = apps.get(ctx.app)?.meta;
+          await formCtx.warn(`${meta?.name || ctx.app} isn't installed here`, 'An admin can install it with **/apps**.');
+          return;
+        }
+        if (h.perm && ctx.serverId) await perms.require(ctx.serverId, ctx.userId, h.perm);
+        if (h.owner && ctx.userId !== formArgs[h.ownerArg ?? 0]) {
+          await formCtx.ephemeral({ embeds: [dialog.denied(null, { title: 'Not your form', body: 'Run the command yourself to get your own.' })] });
+          return;
+        }
+        await h.run(formCtx);
+      };
+      void runForm().catch(async (e) => {
+        try { await (formCtx || ctx).fail(e); } catch (e2) { log.error('[chat form]', e2); }
+      });
       return 'chat';
     },
 
@@ -200,8 +309,8 @@ export function createEngine({ bot, config = {}, store = createMemoryStore(), lo
       }
     }
   };
-  handleWithUpkeep.yaposFresh = true;
-  bot.handle = handleWithUpkeep;
+  engine.events = createLanes({ run: handleWithUpkeep, fail: (e) => bot.fail(e), log });
+  bot.handle = engine.events.dispatch;
   engine.router = createRouter({ bot, engine, log });
   engine.router.attach();
 
@@ -232,7 +341,7 @@ export function createEngine({ bot, config = {}, store = createMemoryStore(), lo
   });
   bot.on('command', () => { stats.commands++; });
   bot.on('interaction', () => { stats.interactions++; });
-  bot.on('member_join', (ev) => cache.invalidate(ev.server_id));
+  bot.on('member_join', forgetMember);
   const forgetRoles = (ev) => { if (ev?.server_id) perms.invalidateKey(`r:${ev.server_id}`); };
   for (const name of ['role_create', 'role_update', 'role_delete']) bot.on(name, forgetRoles);
   const SERVER_GONE_DEDUPE_MS = 60_000;
@@ -247,7 +356,7 @@ export function createEngine({ bot, config = {}, store = createMemoryStore(), lo
     void engine.emit('server_remove', { server_id: sid, via });
   };
   bot.on('member_leave', (ev) => {
-    cache.invalidate(ev.server_id);
+    forgetMember(ev);
     const me = bot.me?.id;
     if (me && ev?.server_id && (ev.user_id ?? ev.member?.id ?? ev.id) === me) leftServer(ev.server_id, 'member_leave');
   });

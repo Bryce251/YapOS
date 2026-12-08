@@ -69,16 +69,21 @@ function cleanServers(list) {
 }
 
 async function poll(env, t, url) {
-  await expireJobs(env.DB, t);
-  const jobs = await claimJobs(env.DB, t, 25);
-  const wanted = await claimWanted(env.DB, t);
-  const owner = await ownerPoll(env.DB, t);
-  const clanJoins = await clanJoinPoll(env.DB, t);
-  const clanActions = await clanActionPoll(env.DB, t);
-  const hot = wanted.length > 0 || owner.length > 0 || clanJoins.length > 0 || clanActions.length > 0 || (await isHot(env.DB, t)) || (await hasWanted(env.DB, t));
-  const party = await partyPoll(env.DB);
-  const profileSettings = await settingsPoll(env.DB, t);
-  const customBadges = await botCustomBadges(env.DB, url.searchParams.has('badges') ? url.searchParams.get('badges') : null);
+  const db = env.DB;
+  const badges = url.searchParams.has('badges') ? url.searchParams.get('badges') : null;
+  const [jobs, wanted, owner, clanJoins, clanActions, liveSession, wantedSoon, party, profileSettings, customBadges] = await Promise.all([
+    expireJobs(db, t).then(() => claimJobs(db, t, 25)),
+    claimWanted(db, t),
+    ownerPoll(db, t),
+    clanJoinPoll(db, t),
+    clanActionPoll(db, t),
+    isHot(db, t),
+    hasWanted(db, t),
+    partyPoll(db),
+    settingsPoll(db, t),
+    botCustomBadges(db, badges),
+  ]);
+  const hot = wanted.length > 0 || owner.length > 0 || clanJoins.length > 0 || clanActions.length > 0 || liveSession || wantedSoon;
   return json(customBadges ? { jobs, hot, wanted, party, profileSettings, owner, clanJoins, clanActions, customBadges } : { jobs, hot, wanted, party, profileSettings, owner, clanJoins, clanActions });
 }
 

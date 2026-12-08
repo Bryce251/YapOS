@@ -517,6 +517,11 @@ export async function createHarness({ verified = false, store = createMemoryStor
     }
   }
   if (loadApps) await engine.load(apps ? [...new Set(['system', ...apps])] : null);
+  const laneDispatch = bot.handle;
+  const handleAndWait = async (ev) => { const out = await laneDispatch(ev); await engine.events.idle(); return out; };
+  Object.assign(handleAndWait, { yaposFresh: true, yaposPrefixes: true });
+  bot.handle = handleAndWait;
+  const deliver = async (ev) => { const out = await bot.handle(ev); await engine.events.idle(); return out; };
 
   let evId = 1000;
   const S = IDS.server;
@@ -524,6 +529,7 @@ export async function createHarness({ verified = false, store = createMemoryStor
 
   const h = {
     bot, engine, fake, store, log, lines, IDS,
+    deliver,
     settle,
     clock: fake.clock,
     fakeClock,
@@ -574,7 +580,7 @@ export async function createHarness({ verified = false, store = createMemoryStor
       };
       const cmd = /^[/!]([a-z0-9_-]{1,32})(?:\s+([\s\S]*))?$/i.exec(content);
       if (cmd && bot.commands.has(cmd[1].toLowerCase())) { data.command = cmd[1].toLowerCase(); data.args = (cmd[2] || '').trim(); }
-      await bot.handle({ id: ++evId, type: 'message', data, created_at: eventStamp({ createdAt, lateBy }) });
+      await deliver({ id: ++evId, type: 'message', data, created_at: eventStamp({ createdAt, lateBy }) });
       await settle();
       return data;
     },
@@ -582,7 +588,7 @@ export async function createHarness({ verified = false, store = createMemoryStor
     async slash(command, args = '', { user = IDS.member, channel = IDS.channels.general, server = S, createdAt = null, lateBy = 0 } = {}) {
       const data = { id: uuid(2), token: `tok${evId}`, command, args, channel_id: channel, server_id: server, user_id: user, username: nameOf(user), expires_at: null };
       fake.pendingInteractions.set(data.id, data);
-      await bot.handle({ id: ++evId, type: 'command', data, created_at: eventStamp({ createdAt, lateBy }) });
+      await deliver({ id: ++evId, type: 'command', data, created_at: eventStamp({ createdAt, lateBy }) });
       await settle();
       return h.answersFor(data.id);
     },
@@ -590,7 +596,7 @@ export async function createHarness({ verified = false, store = createMemoryStor
     async click(customId, { user = IDS.member, channel = IDS.channels.general, server = S, messageId = null, replyId = null, type = 'button', values, createdAt = null, lateBy = 0 } = {}) {
       const data = { id: uuid(3), token: `tok${evId}`, type, custom_id: customId, values: values ?? (type === 'button' ? undefined : []), message_id: messageId, channel_id: channel, server_id: server, user_id: user, username: nameOf(user), expires_at: null, ...(replyId ? { reply_id: replyId } : {}) };
       fake.pendingInteractions.set(data.id, data);
-      await bot.handle({ id: ++evId, type: 'interaction', data, created_at: eventStamp({ createdAt, lateBy }) });
+      await deliver({ id: ++evId, type: 'interaction', data, created_at: eventStamp({ createdAt, lateBy }) });
       await settle();
       return h.answersFor(data.id);
     },
@@ -606,19 +612,19 @@ export async function createHarness({ verified = false, store = createMemoryStor
     async join(userId, { username = 'newbie', server = S, invite_code = null, createdAt = null, lateBy = 0 } = {}) {
       if (!fake.memberOf(server, userId)) fake.state.members[server].push({ id: userId, username, display_name: username, nickname: null, roles: [], joined_at: new Date(fake.clock.t).toISOString() });
       const member_count = fake.state.members[server].length;
-      await bot.handle({ id: ++evId, type: 'member_join', data: { server_id: server, channel_id: null, user_id: userId, username, joined_at: new Date(fake.clock.t).toISOString(), member_count, invite_code }, created_at: eventStamp({ createdAt, lateBy }) });
+      await deliver({ id: ++evId, type: 'member_join', data: { server_id: server, channel_id: null, user_id: userId, username, joined_at: new Date(fake.clock.t).toISOString(), member_count, invite_code }, created_at: eventStamp({ createdAt, lateBy }) });
       await settle();
     },
     async leave(userId, { server = S, createdAt = null, lateBy = 0 } = {}) {
       const m = fake.memberOf(server, userId);
       fake.state.members[server] = fake.state.members[server].filter((x) => x.id !== userId);
-      await bot.handle({ id: ++evId, type: 'member_leave', data: { server_id: server, channel_id: null, user_id: userId, username: m?.username || 'gone', joined_at: null, member_count: fake.state.members[server].length }, created_at: eventStamp({ createdAt, lateBy }) });
+      await deliver({ id: ++evId, type: 'member_leave', data: { server_id: server, channel_id: null, user_id: userId, username: m?.username || 'gone', joined_at: null, member_count: fake.state.members[server].length }, created_at: eventStamp({ createdAt, lateBy }) });
       await settle();
     },
     async react(messageId, emoji, { user = IDS.member, channel = IDS.channels.general, server = S, remove = false, createdAt = null, lateBy = 0 } = {}) {
       if (remove) fake.state.reactions = fake.state.reactions.filter((r) => !(r.message_id === messageId && r.emoji === emoji && r.user_id === user));
       else if (!fake.state.reactions.some((r) => r.message_id === messageId && r.emoji === emoji && r.user_id === user)) fake.state.reactions.push({ channel_id: channel, message_id: messageId, emoji, user_id: user });
-      await bot.handle({ id: ++evId, type: remove ? 'reaction_remove' : 'reaction_add', data: { message_id: messageId, channel_id: channel, server_id: server, user_id: user, username: nameOf(user), emoji, message_author_id: IDS.bot }, created_at: eventStamp({ createdAt, lateBy }) });
+      await deliver({ id: ++evId, type: remove ? 'reaction_remove' : 'reaction_add', data: { message_id: messageId, channel_id: channel, server_id: server, user_id: user, username: nameOf(user), emoji, message_author_id: IDS.bot }, created_at: eventStamp({ createdAt, lateBy }) });
       await settle();
     },
     addSecondAdmin() {
@@ -629,12 +635,12 @@ export async function createHarness({ verified = false, store = createMemoryStor
 
     async voiceJoin(userId, { channel = IDS.channels.voice, server = S, createdAt = null, lateBy = 0 } = {}) {
       (fake.state.voice[channel] ||= new Set()).add(userId);
-      await bot.handle({ id: ++evId, type: 'voice_join', data: { user_id: userId, channel_id: channel, server_id: server }, created_at: eventStamp({ createdAt, lateBy }) });
+      await deliver({ id: ++evId, type: 'voice_join', data: { user_id: userId, channel_id: channel, server_id: server }, created_at: eventStamp({ createdAt, lateBy }) });
       await settle();
     },
     async voiceLeave(userId, { channel = IDS.channels.voice, server = S, createdAt = null, lateBy = 0 } = {}) {
       fake.state.voice[channel]?.delete(userId);
-      await bot.handle({ id: ++evId, type: 'voice_leave', data: { user_id: userId, channel_id: channel, server_id: server }, created_at: eventStamp({ createdAt, lateBy }) });
+      await deliver({ id: ++evId, type: 'voice_leave', data: { user_id: userId, channel_id: channel, server_id: server }, created_at: eventStamp({ createdAt, lateBy }) });
       await settle();
     },
 
@@ -642,12 +648,12 @@ export async function createHarness({ verified = false, store = createMemoryStor
       const cid = `d${user.slice(1)}`;
       fake.state.dms[cid] = user;
       const files = attachments.map((a) => ({ path: a.path, name: a.name ?? null, size: a.size ?? null, width: a.width ?? null, height: a.height ?? null, voice_secs: a.voice_secs ?? null }));
-      await bot.handle({ id: ++evId, type: 'dm_message', data: { id: uuid(4), channel_id: cid, dm_channel_id: cid, server_id: null, is_dm: true, dm: true, author_id: user, author: nameOf(user), author_name: nameOf(user), content, attachment: files[0]?.path ?? null, attachments: files, created_at: eventStamp({ createdAt, lateBy }), author_bot: false }, created_at: eventStamp({ createdAt, lateBy }) });
+      await deliver({ id: ++evId, type: 'dm_message', data: { id: uuid(4), channel_id: cid, dm_channel_id: cid, server_id: null, is_dm: true, dm: true, author_id: user, author: nameOf(user), author_name: nameOf(user), content, attachment: files[0]?.path ?? null, attachments: files, created_at: eventStamp({ createdAt, lateBy }), author_bot: false }, created_at: eventStamp({ createdAt, lateBy }) });
       await settle();
     },
 
     async event(type, data = {}, { createdAt = null, lateBy = 0 } = {}) {
-      await bot.handle({ id: ++evId, type, data: { server_id: S, ...data }, created_at: eventStamp({ createdAt, lateBy }) });
+      await deliver({ id: ++evId, type, data: { server_id: S, ...data }, created_at: eventStamp({ createdAt, lateBy }) });
       await settle();
     },
 
@@ -656,7 +662,7 @@ export async function createHarness({ verified = false, store = createMemoryStor
       if (m && Array.isArray(roles)) m.roles = [...roles];
       if (m && nickname !== undefined) m.nickname = nickname;
       const data = { server_id: server, user_id: userId, nickname: nickname !== undefined ? nickname : m?.nickname ?? null, roles: Array.isArray(roles) ? [...roles] : [...(m?.roles || [])] };
-      await bot.handle({ id: ++evId, type: 'member_update', data, created_at: eventStamp({ createdAt, lateBy }) });
+      await deliver({ id: ++evId, type: 'member_update', data, created_at: eventStamp({ createdAt, lateBy }) });
       await settle();
       return data;
     },
@@ -669,7 +675,7 @@ export async function createHarness({ verified = false, store = createMemoryStor
       if (kind === 'update' && known) Object.assign(known, role);
       if (kind === 'delete') fake.state.roles[server] = list.filter((r) => r.id !== role.id);
       const data = { server_id: server, role: { ...(known || {}), ...role } };
-      await bot.handle({ id: ++evId, type: `role_${kind}`, data, created_at: eventStamp({ createdAt, lateBy }) });
+      await deliver({ id: ++evId, type: `role_${kind}`, data, created_at: eventStamp({ createdAt, lateBy }) });
       await settle();
       return data;
     },
@@ -680,7 +686,7 @@ export async function createHarness({ verified = false, store = createMemoryStor
       if (removed) fake.state.bans[server] = bans.filter((x) => x.user_id !== userId);
       else if (!bans.some((x) => x.user_id === userId)) bans.push({ user_id: userId, banned_by: null, created_at: new Date(fake.clock.t).toISOString(), user: null });
       const data = { server_id: server, user_id: userId, username: name };
-      await bot.handle({ id: ++evId, type: removed ? 'ban_remove' : 'ban_add', data, created_at: eventStamp({ createdAt, lateBy }) });
+      await deliver({ id: ++evId, type: removed ? 'ban_remove' : 'ban_add', data, created_at: eventStamp({ createdAt, lateBy }) });
       await settle();
       return data;
     },
@@ -689,7 +695,7 @@ export async function createHarness({ verified = false, store = createMemoryStor
       const ch = fake.channelById(channelId);
       if (fake.state.channels[server]) fake.state.channels[server] = fake.state.channels[server].filter((c) => c.id !== channelId);
       const data = { ...(ch || { id: channelId, name: 'deleted', type: 'text', kind: 'text' }), server_id: server, object: 'channel' };
-      await bot.handle({ id: ++evId, type: 'channel_delete', data, created_at: eventStamp({ createdAt, lateBy }) });
+      await deliver({ id: ++evId, type: 'channel_delete', data, created_at: eventStamp({ createdAt, lateBy }) });
       await settle();
       return data;
     },

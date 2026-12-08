@@ -199,18 +199,22 @@ test('reward roles stack by default, or keep only the highest', async (t) => {
   assert.deepEqual(cfg(h).rewards, { 2: IDS.roles.gamer, 5: IDS.roles.vip });
   const svc = h.engine.service('levels');
   await svc.addXp(S, IDS.member, totalXpForLevel(2), 'test');
+  await svc.settle();
   let roles = h.fake.memberOf(S, IDS.member).roles;
   assert.ok(roles.includes(IDS.roles.gamer));
   assert.ok(!roles.includes(IDS.roles.vip));
   await svc.addXp(S, IDS.member, totalXpForLevel(5) - totalXpForLevel(2), 'test');
+  await svc.settle();
   roles = h.fake.memberOf(S, IDS.member).roles;
   assert.ok(roles.includes(IDS.roles.gamer) && roles.includes(IDS.roles.vip), 'stacked');
 
   await h.slash('levels', 'stack off', { user: IDS.admin });
   assert.equal(cfg(h).stackRewards, false);
   await svc.addXp(S, IDS.member2, totalXpForLevel(3), 'test');
+  await svc.settle();
   assert.ok(h.fake.memberOf(S, IDS.member2).roles.includes(IDS.roles.gamer));
   await svc.addXp(S, IDS.member2, totalXpForLevel(6), 'test');
+  await svc.settle();
   roles = h.fake.memberOf(S, IDS.member2).roles;
   assert.ok(roles.includes(IDS.roles.vip));
   assert.ok(!roles.includes(IDS.roles.gamer), 'lower reward removed');
@@ -856,9 +860,11 @@ test('keep-highest mode does not take old rewards away when the new one fails', 
   await h.slash('levels', 'stack off', { user: IDS.admin });
   const svc = h.engine.service('levels');
   await svc.addXp(S, IDS.member, totalXpForLevel(2), 'test');
+  await svc.settle();
   assert.ok(h.fake.memberOf(S, IDS.member).roles.includes(IDS.roles.gamer));
   h.fake.fail('PUT', new RegExp(`/roles/${IDS.roles.vip}$`), { status: 403, error: 'Missing permission' });
   await svc.addXp(S, IDS.member, totalXpForLevel(5) - totalXpForLevel(2), 'test');
+  await svc.settle();
   const roles = h.fake.memberOf(S, IDS.member).roles;
   assert.ok(!roles.includes(IDS.roles.vip));
   assert.ok(roles.includes(IDS.roles.gamer), 'kept the lower reward');

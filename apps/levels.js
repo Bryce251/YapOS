@@ -119,7 +119,7 @@ const states = new WeakMap();
 function stateOf(engine) {
   let s = states.get(engine);
   if (!s) {
-    s = { lastXp: new Map(), pendingMsgs: new Map(), sessions: new Map(), closed: new Map(), voiceCache: new Map(), avatars: new Map(), names: new Map(), logged: new Set(), restores: new Map(), usedAudit: new Set(), seen: 0 };
+    s = { lastXp: new Map(), pendingMsgs: new Map(), sessions: new Map(), closed: new Map(), voiceCache: new Map(), avatars: new Map(), names: new Map(), logged: new Set(), restores: new Map(), usedAudit: new Set(), levelUps: new Map(), seen: 0 };
     states.set(engine, s);
   }
   return s;
@@ -304,6 +304,17 @@ async function announce(engine, sid, uid, level, { channelId } = {}) {
   if (here) queueSend(engine, sid, here, text, key);
 }
 
+function queueLevelUp(engine, sid, uid, level, opts) {
+  const st = stateOf(engine);
+  const k = `${sid}:${uid}`;
+  const next = (st.levelUps.get(k) || Promise.resolve())
+    .then(() => onLevelUp(engine, sid, uid, level, opts))
+    .catch((e) => engine.log.debug('[levels] level-up failed', e?.message))
+    .finally(() => { if (st.levelUps.get(k) === next) st.levelUps.delete(k); });
+  st.levelUps.set(k, next);
+  return next;
+}
+
 async function onLevelUp(engine, sid, uid, level, opts) {
   try { await announce(engine, sid, uid, level, opts); } catch (e) { engine.log.debug('[levels] announce failed', e?.message); }
   try { await grantRewards(engine, sid, uid, level); } catch (e) { engine.log.debug('[levels] rewards failed', e?.message); }
@@ -369,7 +380,7 @@ async function addXp(engine, sid, uid, amount, extra = {}) {
   if (gained > 0) {
     try { addSeason(engine, 'xp', uid, gained); } catch (e) { engine.log.debug('[levels] season XP failed', e?.message); }
   }
-  if (res.leveledUp && sid) await onLevelUp(engine, sid, uid, res.level, { channelId: extra.channelId });
+  if (res.leveledUp && sid) queueLevelUp(engine, sid, uid, res.level, { channelId: extra.channelId });
   if (gained > 0 || extra.messages || extra.voiceSeconds) {
     try {
       await engine.bot.emit?.('xp:gained', { user: uid, server_id: null, serverId: sid || null, amount: Math.max(0, gained), reason: extra.reason || null, messages: Number(extra.messages) || 0, voiceSeconds: Number(extra.voiceSeconds) || 0, level: res.level, leveledUp: res.leveledUp });
@@ -449,9 +460,11 @@ async function onMessage(ctx, msg) {
   if ((cfg.noXpRoles || []).length) {
     const m = await engine.perms.member(sid, uid).catch(() => null);
     if (m && (m.roles || []).some((r) => cfg.noXpRoles.includes(r))) {
-      st.lastXp.delete(key);
-      if (last !== undefined) st.lastXp.set(key, last);
-      if (messages > 1) st.pendingMsgs.set(key, messages - 1);
+      if (st.lastXp.get(key) === now) {
+        st.lastXp.delete(key);
+        if (last !== undefined) st.lastXp.set(key, last);
+      }
+      if (messages > 1) st.pendingMsgs.set(key, (st.pendingMsgs.get(key) || 0) + messages - 1);
       return;
     }
   }
@@ -1610,6 +1623,7 @@ export const { setup, teardown, check } = defineApp({
       return { ...u, ...progressOf(u.xp), level: u.level };
     },
     addXp: (sid, uid, amount, reason, opts = {}) => addXp(engine, sid, uid, amount, { ...opts, reason }),
+    settle: () => Promise.all([...stateOf(engine).levelUps.values()]),
     seasonBoard: () => seasonBoard(engine, 'xp'),
     seasonScore: (uid) => seasonScore(engine, 'xp', uid),
     seasonBadges: (uid) => seasonBadges(engine, uid),

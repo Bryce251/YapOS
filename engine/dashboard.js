@@ -6,8 +6,15 @@ import { canGiveCurrency, CURRENCY, GLOBAL_KEY, withGiftBadges, badgeGifts, cust
 import { profileSync } from './profiles-sync.js';
 import { createOwnerActions } from './owner-actions.js';
 
-const IDLE_MS = 15_000;
+const IDLE_MS = 5_000;
 const HOT_MS = 2_000;
+const AFTER_JOBS_MS = 250;
+const FOLLOW_MS = 700;
+const FOLLOW_WINDOW_MS = 4_000;
+const JOB_WORKERS = 4;
+const BG_HEAD_START_MS = 250;
+const ACCESS_SNAPSHOT_MS = 2 * 60_000;
+const WRITE_JOBS = new Set(['change', 'modaction', 'ticketaction']);
 const FIRST_BACKOFF_MS = 5_000;
 const MAX_BACKOFF_MS = 60_000;
 const START_DELAY_MS = 1_000;
@@ -65,6 +72,7 @@ const BAD_LENGTH = "I couldn't read that length. Try something like 10m, 2h or 3
 const OWNER_ONLY = 'Only the bot owner can change this.';
 const MAX_WANTED = 25;
 const PROFILE_WORKERS = 4;
+const SERVER_WORKERS = 6;
 const PEOPLE_TTL_MS = 12 * 60 * 60 * 1000;
 const PEOPLE_GONE_TTL_MS = 6 * 60 * 60 * 1000;
 const PEOPLE_PER_BOARD = 80;
@@ -310,6 +318,13 @@ export function createDashboard({ engine, url, secret, fetch: fetchImpl = global
     reportsOpen: 0, partyStats: new Map(), partyAcks: [], shardAcks: [], ratesDirty: true, ratesRun: null,
     catalogDirty: true, catalogRun: null, catalogMonth: null, people: new Map(), peopleRun: null,
     clanRev: null, clanSent: new Map(), clanFull: false, clanRetryAt: -Infinity, clanResults: new Map(), clanActionResults: new Map(), clanFeedSent: 0, clanFeedId: null, clanSettingsSig: null,
+    bgRun: null, bgWaited: 0, followUntil: -Infinity, snapGen: new Map(), pubGen: new Map(),
+  };
+
+  const bump = (map, sid) => {
+    const n = (map.get(sid) ?? 0) + 1;
+    map.set(sid, n);
+    return n;
   };
 
   async function request(method, path, body) {
@@ -477,10 +492,16 @@ export function createDashboard({ engine, url, secret, fetch: fetchImpl = global
   }
 
   async function pushSnapshot(sid) {
+    const gen = bump(state.snapGen, sid);
     const body = await snapshot(sid);
+    if (state.snapGen.get(sid) !== gen) {
+      state.dirty.add(sid);
+      return body;
+    }
     const r = await request('PUT', `/bot/snapshot/${encodeURIComponent(sid)}`, body);
     if (r.ok) state.snapped.set(sid, now());
     else log.debug(`[dashboard] snapshot push for ${sid} answered ${r.status}`);
+    if (state.snapGen.get(sid) !== gen) state.dirty.add(sid);
     return body;
   }
 
@@ -578,19 +599,33 @@ export function createDashboard({ engine, url, secret, fetch: fetchImpl = global
     return { ok: r.ok, status: r.status };
   }
 
-  async function publishPublic(sid) {
+  function pageLive(sid, slug) {
+    const page = engine.settings.core(sid).publicPage;
+    return plainObject(page) && page.enabled === true && (slug === undefined || page.slug === slug);
+  }
+
+  async function putPublic(sid, background) {
     if (!enabled) return { ok: false, status: 0 };
+    const gen = bump(state.pubGen, sid);
     const body = await publicPage(sid);
+    if (background && (state.pubGen.get(sid) !== gen || !pageLive(sid, body.slug))) return { ok: true, status: 0, skipped: true };
     const r = await request('PUT', `/bot/public/${encodeURIComponent(sid)}`, body);
     if (r.ok) {
       state.published.set(sid, now());
       state.boardAt = now();
     }
+    if (background && state.pubGen.get(sid) !== gen) {
+      state.published.delete(sid);
+      if (!pageLive(sid)) await unpublishPublic(sid).catch((e) => log.debug('[dashboard] taking down an old public page failed', e?.message));
+    }
     return { ok: r.ok, status: r.status };
   }
 
+  const publishPublic = (sid) => putPublic(sid, false);
+
   async function unpublishPublic(sid) {
     if (!enabled) return { ok: false, status: 0 };
+    bump(state.pubGen, sid);
     state.published.delete(sid);
     const r = await request('DELETE', `/bot/public/${encodeURIComponent(sid)}`);
     return { ok: r.ok || r.status === 404, status: r.status };
@@ -683,9 +718,10 @@ export function createDashboard({ engine, url, secret, fetch: fetchImpl = global
       }
     }
     if (labels.length) modLog(sid, member, meta.name, [...new Set(labels)]).catch((e) => log.debug('[dashboard] mod log line failed', e?.message));
-    const snap = await pushSnapshot(sid).catch((e) => { log.debug('[dashboard] snapshot after change failed', e?.message); return null; });
-    const fresh = snap || { apps: appsPart(sid), settings: await settingsPart(sid) };
-    return { result: { grant: true, level, applied, errors, snapshot: { apps: fresh.apps, settings: fresh.settings } } };
+    bump(state.snapGen, sid);
+    state.dirty.add(sid);
+    const fresh = { apps: appsPart(sid), settings: await settingsPart(sid) };
+    return { result: { grant: true, level, applied, errors, snapshot: fresh } };
   }
 
   const denied = (level) => ({ result: { grant: false, level, error: NOT_ADMIN }, error: NOT_ADMIN });
@@ -956,13 +992,21 @@ export function createDashboard({ engine, url, secret, fetch: fetchImpl = global
   }
 
   async function runServers(uid) {
-    const out = [];
-    for (const s of await botServers()) {
-      if (!s?.id) continue;
-      const { level } = await levelOf(s.id, uid).catch(() => ({ level: null }));
-      if (!GRANT_LEVELS.has(level)) continue;
-      out.push({ id: s.id, name: s.name || 'Server', icon_url: avatarUrl(s.icon_path ?? s.icon ?? null), member_count: s.member_count ?? 0, level });
+    const list = (await botServers()).filter((s) => s?.id);
+    const levels = new Array(list.length).fill(null);
+    let next = 0;
+    async function worker() {
+      while (next < list.length) {
+        const i = next++;
+        levels[i] = (await levelOf(list[i].id, uid).catch(() => ({ level: null }))).level;
+      }
     }
+    await Promise.all(Array.from({ length: Math.min(SERVER_WORKERS, list.length) }, worker));
+    const out = [];
+    list.forEach((s, i) => {
+      if (!GRANT_LEVELS.has(levels[i])) return;
+      out.push({ id: s.id, name: s.name || 'Server', icon_url: avatarUrl(s.icon_path ?? s.icon ?? null), member_count: s.member_count ?? 0, level: levels[i] });
+    });
     return { result: { servers: out } };
   }
 
@@ -971,7 +1015,9 @@ export function createDashboard({ engine, url, secret, fetch: fetchImpl = global
     const grant = GRANT_LEVELS.has(level);
     if (grant) {
       state.used.set(sid, now());
-      await pushSnapshot(sid).catch((e) => log.debug('[dashboard] snapshot for access failed', e?.message));
+      const last = state.snapped.get(sid);
+      if (last === undefined || now() - last > ACCESS_SNAPSHOT_MS) await pushSnapshot(sid).catch((e) => log.debug('[dashboard] snapshot for access failed', e?.message));
+      else state.dirty.add(sid);
     }
     return { result: { grant, level } };
   }
@@ -1049,16 +1095,81 @@ export function createDashboard({ engine, url, secret, fetch: fetchImpl = global
 
   const retryable = (status) => status >= 500 || status === 401 || status === 403 || status === 408 || status === 429 || !status;
 
-  async function postResults(results) {
-    state.pending.push(...results.filter(Boolean).map(fitResult));
+  function queueResult(result) {
+    if (!result) return;
+    state.pending.push(fitResult(result));
     if (state.pending.length > MAX_PENDING_RESULTS) state.pending.splice(0, state.pending.length - MAX_PENDING_RESULTS);
+  }
+
+  async function drainResults() {
     while (state.pending.length) {
       const batch = nextBatch();
       const r = await request('POST', '/bot/results', { results: batch });
       if (!r.ok && retryable(r.status)) throw Object.assign(new Error(`results answered ${r.status}`), { status: r.status });
       if (!r.ok) log.warn(`[dashboard] the dashboard refused ${batch.length} job result(s) (${r.status}); dropping them.`);
-      state.pending.splice(0, batch.length);
+      const sent = new Set(batch);
+      state.pending = state.pending.filter((x) => !sent.has(x));
     }
+  }
+
+  function resultPoster() {
+    let flushing = null;
+    let failure = null;
+    const kick = () => {
+      if (failure || flushing) return;
+      flushing = drainResults()
+        .catch((e) => { failure ??= e; })
+        .finally(() => {
+          flushing = null;
+          if (state.pending.length) kick();
+        });
+    };
+    return {
+      kick,
+      async done() {
+        kick();
+        while (flushing) await flushing;
+        if (failure) throw failure;
+      },
+    };
+  }
+
+  function jobLanes(jobs) {
+    const lanes = [];
+    const writes = new Map();
+    for (const job of jobs) {
+      const sid = plainObject(job) && WRITE_JOBS.has(job.type) ? safeId(job.server_id) : null;
+      if (!sid) {
+        lanes.push([job]);
+        continue;
+      }
+      let lane = writes.get(sid);
+      if (!lane) {
+        lane = [];
+        writes.set(sid, lane);
+        lanes.push(lane);
+      }
+      lane.push(job);
+    }
+    return lanes;
+  }
+
+  async function runJobs(jobs, onResult) {
+    const lanes = jobLanes(jobs);
+    let next = 0;
+    async function worker() {
+      while (next < lanes.length) {
+        for (const job of lanes[next++]) {
+          const out = await runJob(job).catch((e) => {
+            log.warn('[dashboard] a job failed:', e);
+            const id = plainObject(job) && (typeof job.id === 'string' || typeof job.id === 'number') && String(job.id).length <= 100 ? job.id : null;
+            return id === null ? null : { id, ok: false, error: 'YapOS ran into a problem. Try again in a minute.' };
+          });
+          onResult(out);
+        }
+      }
+    }
+    await Promise.all(Array.from({ length: Math.min(JOB_WORKERS, lanes.length) }, worker));
   }
 
   async function pushDirty() {
@@ -1099,7 +1210,7 @@ export function createDashboard({ engine, url, secret, fetch: fetchImpl = global
       }
       state.gone.delete(sid);
       budget--;
-      const r = await publishPublic(sid).catch(() => ({ ok: false }));
+      const r = await putPublic(sid, true).catch(() => ({ ok: false }));
       if (!r.ok) state.published.set(sid, t);
     }
   }
@@ -1644,10 +1755,47 @@ export function createDashboard({ engine, url, secret, fetch: fetchImpl = global
     return { applied, posted: r.ok ? results.length : 0 };
   }
 
+  async function syncPoll(data) {
+    if (data?.party !== undefined) await applyParty(data.party).catch((e) => log.debug('[dashboard] Party sync failed', e?.message));
+    if (Array.isArray(data?.profileSettings) && data.profileSettings.length) await profileSync(engine, { fetch: fetchImpl }).applySettings(data.profileSettings).catch((e) => log.debug('[dashboard] profile settings sync failed', e?.message));
+    if (data?.customBadges !== undefined) {
+      try { applyCustomBadges(data.customBadges); } catch (e) { log.debug('[dashboard] custom badge sync failed', e?.message); }
+    }
+    await syncOwner(data?.owner).catch((e) => log.debug('[dashboard] owner sync failed', e?.message));
+    if ((Array.isArray(data?.clanJoins) && data.clanJoins.length) || state.clanResults.size) await applyClanJoins(data?.clanJoins).catch((e) => log.debug('[dashboard] clan joins failed', e?.message));
+    if ((Array.isArray(data?.clanActions) && data.clanActions.length) || state.clanActionResults.size) await applyClanActions(data?.clanActions).catch((e) => log.debug('[dashboard] clan actions failed', e?.message));
+  }
+
+  async function headStart(run) {
+    if (!run) return;
+    const started = now();
+    let timer;
+    const cap = new Promise((resolve) => {
+      timer = setTimeout(resolve, BG_HEAD_START_MS);
+      timer.unref?.();
+    });
+    await Promise.race([run, cap]);
+    clearTimeout(timer);
+    state.bgWaited = Math.max(0, now() - started);
+  }
+
+  function background() {
+    if (state.bgRun) return null;
+    state.bgRun = (async () => {
+      await syncClans().catch((e) => log.debug('[dashboard] clan directory push failed', e?.message));
+      await pushDirty();
+      await refresh();
+    })()
+      .catch((e) => log.debug('[dashboard] background sync failed', e?.message))
+      .finally(() => { state.bgRun = null; });
+    return state.bgRun;
+  }
+
   async function tick() {
     if (!enabled) return null;
     if (state.busy) return state.delay;
     state.busy = true;
+    state.bgWaited = 0;
     let delay;
     try {
       const r = await request('GET', `/bot/poll?wait=0&badges=${encodeURIComponent(customBadgeVersion(engine))}`);
@@ -1655,26 +1803,23 @@ export function createDashboard({ engine, url, secret, fetch: fetchImpl = global
       const jobs = Array.isArray(r.data?.jobs) ? r.data.jobs.slice(0, MAX_JOBS) : [];
       state.hot = r.data?.hot === true;
       if ((Array.isArray(r.data?.wanted) && r.data.wanted.length) || state.profileRetry.size) lookupProfiles(Array.isArray(r.data?.wanted) ? r.data.wanted : []);
-      const results = [];
-      for (const job of jobs) results.push(await runJob(job));
-      await postResults(results);
-      if (r.data?.party !== undefined) await applyParty(r.data.party).catch((e) => log.debug('[dashboard] Party sync failed', e?.message));
-      if (Array.isArray(r.data?.profileSettings) && r.data.profileSettings.length) await profileSync(engine, { fetch: fetchImpl }).applySettings(r.data.profileSettings).catch((e) => log.debug('[dashboard] profile settings sync failed', e?.message));
-      if (r.data?.customBadges !== undefined) {
-        try { applyCustomBadges(r.data.customBadges); } catch (e) { log.debug('[dashboard] custom badge sync failed', e?.message); }
+      const poster = resultPoster();
+      try {
+        await Promise.all([
+          runJobs(jobs, (result) => { queueResult(result); poster.kick(); }),
+          syncPoll(r.data),
+        ]);
+      } finally {
+        await poster.done();
       }
-      await syncOwner(r.data?.owner).catch((e) => log.debug('[dashboard] owner sync failed', e?.message));
-      if ((Array.isArray(r.data?.clanJoins) && r.data.clanJoins.length) || state.clanResults.size) await applyClanJoins(r.data?.clanJoins).catch((e) => log.debug('[dashboard] clan joins failed', e?.message));
-      if ((Array.isArray(r.data?.clanActions) && r.data.clanActions.length) || state.clanActionResults.size) await applyClanActions(r.data?.clanActions).catch((e) => log.debug('[dashboard] clan actions failed', e?.message));
-      await syncClans().catch((e) => log.debug('[dashboard] clan directory push failed', e?.message));
       if (state.catalogMonth && state.catalogMonth !== owner.catalogMonth()) state.catalogDirty = true;
       if (state.catalogDirty && !state.catalogRun) state.catalogRun = sendCatalog().catch((e) => log.debug('[dashboard] owner catalog push failed', e?.message)).finally(() => { state.catalogRun = null; });
       if (state.ratesDirty && !state.ratesRun) state.ratesRun = sendPartyRates().catch((e) => log.debug('[dashboard] Party rates push failed', e?.message)).finally(() => { state.ratesRun = null; });
-      await pushDirty();
-      await refresh();
+      await headStart(background());
       if (state.failures) log.info('[dashboard] connected again');
       state.failures = 0;
-      delay = state.hot ? HOT_MS : IDLE_MS;
+      if (jobs.length) state.followUntil = now() + FOLLOW_WINDOW_MS;
+      delay = jobs.length >= MAX_JOBS ? 0 : jobs.length ? AFTER_JOBS_MS : now() < state.followUntil ? FOLLOW_MS : state.hot ? HOT_MS : IDLE_MS;
     } catch (e) {
       state.failures++;
       delay = Math.min(MAX_BACKOFF_MS, FIRST_BACKOFF_MS * 2 ** (state.failures - 1));
@@ -1699,7 +1844,7 @@ export function createDashboard({ engine, url, secret, fetch: fetchImpl = global
     state.timer = null;
     if (state.stopped) return;
     const d = await tick();
-    schedule(d ?? IDLE_MS);
+    schedule(Math.max(0, (d ?? IDLE_MS) - state.bgWaited));
   }
 
   return {
@@ -1724,7 +1869,12 @@ export function createDashboard({ engine, url, secret, fetch: fetchImpl = global
       state.stopped = true;
       if (state.timer) clearT(state.timer);
       state.timer = null;
+      return state.bgRun ? state.bgRun.then(() => undefined) : Promise.resolve();
     },
+    async idle() {
+      while (state.bgRun) await state.bgRun;
+    },
+    get backgroundWork() { return state.bgRun; },
     get profileWork() { return state.profileRun; },
     get ratesWork() { return state.ratesRun; },
     get catalogWork() { return state.catalogRun; },

@@ -1,6 +1,6 @@
 import { h } from '../dom.js';
 import { icon } from '../icons.js';
-import { avatar, badge, button, emptyState, linkButton, loadingRegion, pageHeader, skeleton } from '../ui.js';
+import { avatar, badge, button, emptyState, linkButton, loadingRegion, pageHeader, setBusy, skeleton } from '../ui.js';
 import { ADD_BOT_URL } from '../links.js';
 import { mountAsync } from './common.js';
 import { serverPath } from '../router.js';
@@ -51,33 +51,76 @@ export function renderServers(ctx) {
     pageHeader({ title: 'Your servers', description: 'Servers where you are an admin or the owner and YapOS is installed.', actions: [addBotButton('sm', 'secondary'), refresh] }),
     body));
   let force = false;
+  let bg = null;
+  const show = (servers) => {
+    if (!servers.length) {
+      body.replaceChildren(emptyState({
+        icon: 'server',
+        title: 'No servers to manage yet',
+        body: "You'll see servers here where YapOS is installed and you are an admin or the owner. Add YapOS to a server, then refresh.",
+        action: addBotButton(),
+      }));
+      return;
+    }
+    body.replaceChildren(h('ul', { class: 'server-grid' }, ...servers.map(serverCard)));
+  };
+  const stopBackground = () => {
+    bg?.abort();
+    bg = null;
+    setBusy(refresh, false);
+  };
+  const background = (job) => {
+    stopBackground();
+    const ctrl = new AbortController();
+    bg = ctrl;
+    ctx.signal?.addEventListener('abort', () => ctrl.abort(), { once: true });
+    setBusy(refresh, true, 'Updating…');
+    api.job(job, { signal: ctrl.signal })
+      .then((list) => {
+        if (ctrl.signal.aborted || !body.isConnected) return;
+        state.servers = readServers(list);
+        state.serversAt = Date.now();
+        show(state.servers);
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (bg !== ctrl) return;
+        bg = null;
+        setBusy(refresh, false);
+      });
+  };
   const reload = mountAsync(body, {
     signal: ctx.signal,
     skeleton: skeletonGrid,
+    pendingText: {
+      label: 'Checking your servers…',
+      hint: 'YapOS is checking which servers you manage.',
+      slowLabel: 'Still checking your servers…',
+      slowHint: "YapOS is in a lot of servers, so the first check can take a little while. After that this page opens instantly. If it never finishes, YapOS may be offline.",
+    },
     load: async ({ onPending, signal }) => {
-      if (!force && state.servers && Date.now() - state.serversAt < SERVERS_TTL) return state.servers;
+      stopBackground();
+      if (!force && state.servers && Date.now() - state.serversAt < SERVERS_TTL) return { servers: state.servers };
+      const fresh = force;
       force = false;
-      const data = await api.get('/api/servers', { signal });
-      let list = data;
+      const data = await api.get(fresh ? '/api/servers?fresh=1' : '/api/servers', { signal });
       if (isPending(data)) {
         onPending(data.job);
-        list = await api.job(data.job, { signal });
+        const list = await api.job(data.job, { signal });
+        state.servers = readServers(list);
+        state.serversAt = Date.now();
+        return { servers: state.servers };
       }
-      state.servers = readServers(list);
-      state.serversAt = Date.now();
-      return state.servers;
+      const servers = readServers(data);
+      if (!data?.job) {
+        state.servers = servers;
+        state.serversAt = Date.now();
+      }
+      return { servers, job: data?.job ?? null };
     },
-    render: (servers) => {
-      if (!servers.length) {
-        body.replaceChildren(emptyState({
-          icon: 'server',
-          title: 'No servers to manage yet',
-          body: "You'll see servers here where YapOS is installed and you are an admin or the owner. Add YapOS to a server, then refresh.",
-          action: addBotButton(),
-        }));
-        return;
-      }
-      body.replaceChildren(h('ul', { class: 'server-grid' }, ...servers.map(serverCard)));
+    render: ({ servers, job }) => {
+      show(servers);
+      if (job) background(job);
     },
   });
   refresh.addEventListener('click', () => {

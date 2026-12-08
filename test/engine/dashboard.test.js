@@ -13,7 +13,7 @@ const C = IDS.channels;
 const OTHER = '5e000000-0000-4000-8000-0000000000aa';
 
 function fakeWorker() {
-  const w = { wanted: [], profiles: [], profilesStatus: 200, queue: [], results: [], snapshots: {}, publics: {}, board: null, slugs: new Map(), requests: [], hot: false, fail: 0, failWith: null, inFlight: 0, maxInFlight: 0, resultPosts: [], resultsStatus: [] };
+  const w = { wanted: [], profiles: [], profilesStatus: 200, queue: [], results: [], snapshots: {}, publics: {}, board: null, slugs: new Map(), requests: [], hot: false, fail: 0, failWith: null, inFlight: 0, maxInFlight: 0, resultPosts: [], resultsStatus: [], hold: null };
   let seq = 0;
   w.add = (type, user, data = {}, server = S) => {
     const id = `job-${++seq}`;
@@ -28,6 +28,7 @@ function fakeWorker() {
     try {
       await new Promise((r) => setImmediate(r));
       const u = new URL(url);
+      if (w.hold) await w.hold(init.method, u.pathname);
       w.requests.push({ method: init.method, path: u.pathname, auth: init.headers?.authorization, signal: !!init.signal });
       if (w.fail > 0) { w.fail--; throw w.failWith || new Error('network down'); }
       if (init.headers?.authorization !== `Bearer ${SECRET}`) return reply(401, { error: 'unauthorized' });
@@ -143,6 +144,42 @@ test('the servers job lists only servers where the user is an admin, and the bot
 
   const mod = await run('servers', IDS.mod);
   assert.deepEqual(mod.result.servers, []);
+});
+
+test('the servers job checks several servers at once, a few at a time, and keeps every answer', async () => {
+  const { h, run } = await setup({ harness: { apps: ['mod'] } });
+  const st = h.fake.state;
+  const extra = Array.from({ length: 20 }, (_, i) => `5e000000-0000-4000-8000-0000000001${String(i).padStart(2, '0')}`);
+  for (const [i, sid] of extra.entries()) {
+    st.servers[sid] = { id: sid, name: `Server ${i}`, icon_path: null, owner_id: i % 2 ? IDS.admin : IDS.member2, member_count: 2 };
+    st.roles[sid] = [];
+    st.members[sid] = [{ id: IDS.member2, username: 'riley', display_name: 'Riley', roles: [] }, { id: IDS.admin, username: 'ada', display_name: 'Ada', roles: [] }];
+    st.channels[sid] = [];
+  }
+  const bot = h.engine.bot;
+  const original = bot.member.bind(bot);
+  let inFlight = 0;
+  let most = 0;
+  bot.member = async (...args) => {
+    inFlight++;
+    most = Math.max(most, inFlight);
+    try {
+      await new Promise((r) => setImmediate(r));
+      await new Promise((r) => setImmediate(r));
+      return await original(...args);
+    } finally {
+      inFlight--;
+    }
+  };
+  const out = await run('servers', IDS.admin);
+  bot.member = original;
+  assert.equal(out.ok, true);
+  const got = new Map(out.result.servers.map((s) => [s.id, s.level]));
+  assert.equal(got.get(S), 'admin');
+  for (const [i, sid] of extra.entries()) assert.equal(got.get(sid), i % 2 ? 'owner' : undefined, `server ${i}`);
+  assert.equal(got.size, 11);
+  assert.ok(most > 1, `lookups ran one at a time (${most})`);
+  assert.ok(most <= 6, `too many lookups at once (${most})`);
 });
 
 test('the access job grants admins, pushes a snapshot, and refuses members', async () => {
@@ -490,12 +527,12 @@ test('a dashboard change posts one line in the mod log', async () => {
   assert.equal(h.sent(C.modlog).length, 1);
 });
 
-test('polling waits 15 s when idle, 2 s when hot, backs off to 60 s on errors, and keeps one request in flight', async () => {
+test('polling waits 5 s when idle, 2 s when hot, backs off to 60 s on errors, and keeps one request in flight', async () => {
   const { dash, w, timers, cleared } = await setup({ harness: { apps: ['mod'], fakeClock: true } });
   assert.equal(dash.start(), true);
   assert.equal(timers.length, 1);
   assert.equal(timers[0].unrefd, true);
-  assert.equal(await dash.tick(), 15000);
+  assert.equal(await dash.tick(), 5000);
   w.hot = true;
   assert.equal(await dash.tick(), 2000);
   w.hot = false;
@@ -503,20 +540,20 @@ test('polling waits 15 s when idle, 2 s when hot, backs off to 60 s on errors, a
   const delays = [];
   for (let i = 0; i < 6; i++) delays.push(await dash.tick());
   assert.deepEqual(delays, [5000, 10000, 20000, 40000, 60000, 60000]);
-  assert.equal(await dash.tick(), 15000);
+  assert.equal(await dash.tick(), 5000);
 
   w.maxInFlight = 0;
   w.queue.length = 0;
   const before = w.requests.length;
   const [a, b] = await Promise.all([dash.tick(), dash.tick()]);
-  assert.equal(a, 15000);
-  assert.equal(b, 15000);
+  assert.equal(a, 5000);
+  assert.equal(b, 5000);
   assert.equal(w.requests.length - before, 1);
   assert.equal(w.maxInFlight, 1);
 
   await timers[0].fn();
   assert.equal(timers.length, 2);
-  assert.equal(timers[1].ms, 15000);
+  assert.equal(timers[1].ms, 5000);
   dash.stop();
   assert.equal(cleared.at(-1), timers[1]);
   assert.equal(dash.running, false);
@@ -657,7 +694,7 @@ test('results go out in size-bounded batches, and a refused batch is dropped ins
   w.resultsStatus.push(503);
   assert.equal(await dash.tick(), 5000);
   assert.equal(w.results.length, 0);
-  assert.equal(await dash.tick(), 15000);
+  assert.equal(await dash.tick(), 5000, 'a retry tick that only sends old answers polls at the idle pace');
   for (const id of ids) assert.equal(w.result(id)?.ok, true, id);
   assert.ok(w.resultPosts.length >= 3);
   for (const p of w.resultPosts) assert.ok(p.bytes <= 1_600_000, `a results post was ${p.bytes} bytes`);
@@ -669,7 +706,7 @@ test('results go out in size-bounded batches, and a refused batch is dropped ins
   assert.equal(w.result(refused), null);
   const posts = w.resultPosts.length;
   const next = w.add('access', IDS.admin);
-  assert.equal(await dash.tick(), 15000);
+  assert.equal(await dash.tick(), 250, 'a tick that answered a job polls again almost at once');
   assert.deepEqual(w.resultPosts.slice(posts).flatMap((p) => p.ids), [next]);
   assert.equal(w.result(next).result.grant, true);
 });
@@ -1487,12 +1524,12 @@ test('a missing bot.user or a refused upload never breaks the poll loop', async 
   const { h, w, dash } = await setup();
   w.profilesStatus = 500;
   w.wanted.push(IDS.admin);
-  assert.equal(await dash.tick(), 15_000);
+  assert.equal(await dash.tick(), 5_000);
   await dash.profileWork;
   assert.equal(w.profiles.length, 1);
   h.engine.bot.user = undefined;
   w.wanted.push(IDS.admin);
-  assert.equal(await dash.tick(), 15_000);
+  assert.equal(await dash.tick(), 5_000);
   assert.equal(dash.profileWork, null);
   assert.equal(await dash.lookupProfiles([]), null);
 });
@@ -1565,4 +1602,206 @@ test('picture fields are read from avatar_path first, then avatar_url, nested us
   assert.deepEqual(pickAvatar({ username: 'x' }), { known: false, url: null }, 'no field means unknown');
   assert.equal(avatarOf({ avatar_path: '../../etc/passwd' }), null);
   assert.equal(avatarOf(null), null);
+});
+
+function gate() {
+  let open;
+  const promise = new Promise((r) => { open = r; });
+  return { promise, open };
+}
+
+async function until(check, rounds = 400) {
+  for (let i = 0; i < rounds && !check(); i++) await new Promise((r) => setImmediate(r));
+  return check();
+}
+
+test('jobs run a few at a time, each answer goes out as soon as it is ready, and a slow job never holds up the others', async () => {
+  const { h, w, dash } = await setup({ harness: { apps: ['mod'] } });
+  const bot = h.engine.bot;
+  const original = bot.member.bind(bot);
+  const slowGate = gate();
+  let live = 0;
+  let peak = 0;
+  bot.member = async (sid, uid) => {
+    live++;
+    peak = Math.max(peak, live);
+    try {
+      if (uid === IDS.mod) await slowGate.promise;
+      await new Promise((r) => setImmediate(r));
+      await new Promise((r) => setImmediate(r));
+      return await original(sid, uid);
+    } finally {
+      live--;
+    }
+  };
+  const slow = w.add('access', IDS.mod);
+  const fast = [IDS.admin, IDS.owner, IDS.member, IDS.member2, IDS.admin, IDS.owner, IDS.member].map((u) => w.add('access', u));
+  const ticking = dash.tick();
+  assert.ok(await until(() => fast.every((id) => w.result(id))), 'the quick answers went out while the slow job was still running');
+  assert.equal(w.result(slow), null);
+  assert.ok(w.resultPosts.length >= 2, 'answers are posted as they finish, not all at the end');
+  slowGate.open();
+  assert.equal(await ticking, 250);
+  assert.equal(w.result(slow).result.grant, false);
+  assert.deepEqual(w.resultPosts.at(-1).ids, [slow]);
+  assert.equal(new Set(w.results.map((r) => r.id)).size, w.results.length, 'no answer is posted twice');
+  assert.ok(peak > 1, `jobs ran one at a time (${peak})`);
+  assert.ok(peak <= 4, `too many jobs at once (${peak})`);
+});
+
+test('two saves for the same server keep their order, while a read for that server does not wait behind them', async () => {
+  const { h, w, dash } = await setup({ harness: { apps: ['mod'] } });
+  const bot = h.engine.bot;
+  const original = bot.member.bind(bot);
+  const slowGate = gate();
+  let held = false;
+  bot.member = async (sid, uid) => {
+    if (uid === IDS.admin && !held) {
+      held = true;
+      await slowGate.promise;
+    }
+    return original(sid, uid);
+  };
+  const first = w.add('change', IDS.admin, { app: 'mod', settings: { dmOnAction: false } });
+  const second = w.add('change', IDS.owner, { app: 'mod', settings: { dmOnAction: true } });
+  const read = w.add('access', IDS.member2);
+  const ticking = dash.tick();
+  assert.ok(await until(() => w.result(read)), 'the read answered while the first save was still waiting');
+  assert.equal(w.result(first), null);
+  assert.equal(w.result(second), null, 'the second save waits for the first one on the same server');
+  slowGate.open();
+  await ticking;
+  const order = w.resultPosts.flatMap((p) => p.ids);
+  assert.ok(order.indexOf(first) < order.indexOf(second));
+  assert.deepEqual(w.result(first).result.applied, { dmOnAction: false });
+  assert.deepEqual(w.result(second).result.applied, { dmOnAction: true });
+  assert.equal(h.engine.settings.appConfig(S, 'mod').dmOnAction, true, 'the later save wins');
+});
+
+test('a failed results post keeps every unsent answer for the next poll and never sends one twice', async () => {
+  const { h, w, dash } = await setup({ harness: { apps: ['mod'] } });
+  const ids = [IDS.admin, IDS.owner, IDS.member, IDS.member2, IDS.mod, IDS.admin].map((u) => w.add('access', u));
+  w.resultsStatus.push(503);
+  assert.equal(await dash.tick(), 5000);
+  assert.equal(w.results.length, 0);
+  await dash.tick();
+  await h.settle();
+  for (const id of ids) assert.ok(w.result(id), id);
+  assert.equal(w.results.length, ids.length);
+});
+
+test('after answering jobs the bot polls again almost at once, keeps a quick pace for a few seconds, then slows down', async () => {
+  const { h, w, dash } = await setup({ harness: { apps: ['mod'], fakeClock: true } });
+  w.add('access', IDS.admin);
+  assert.equal(await dash.tick(), 250);
+  assert.equal(await dash.tick(), 700, 'the follow-up click is picked up quickly');
+  h.clock.t += 4_001;
+  assert.equal(await dash.tick(), 5000);
+  w.hot = true;
+  assert.equal(await dash.tick(), 2000);
+  w.hot = false;
+  for (let i = 0; i < 25; i++) w.queue.push({ id: `j-many-${i}`, type: 'explode', user_id: IDS.admin, server_id: S, data: {} });
+  assert.equal(await dash.tick(), 0, 'a full batch means more are waiting, so poll again right away');
+});
+
+test('slow background work never holds up the next poll and never runs twice at once', async () => {
+  const { h, w, dash, run } = await setup({ harness: { apps: ['mod'] } });
+  await run('access', IDS.admin);
+  const snapshotGate = gate();
+  let snapshotPuts = 0;
+  w.hold = (method, path) => {
+    if (method === 'PUT' && path === `/bot/snapshot/${S}`) {
+      snapshotPuts++;
+      return snapshotGate.promise;
+    }
+    return null;
+  };
+  const a = w.add('change', IDS.admin, { app: 'mod', settings: { dmOnAction: false } });
+  const started = Date.now();
+  assert.equal(await dash.tick(), 250);
+  assert.ok(Date.now() - started < 2000, 'the tick returned while the snapshot push was still waiting');
+  assert.equal(w.result(a).ok, true);
+  assert.ok(dash.backgroundWork, 'the snapshot push carries on in the background');
+  assert.ok(await until(() => snapshotPuts === 1));
+  const b = w.add('access', IDS.admin);
+  await dash.tick();
+  assert.equal(w.result(b).result.grant, true, 'the next poll still answers jobs');
+  assert.equal(snapshotPuts, 1, 'a second background run does not start while the first is busy');
+  w.hold = null;
+  snapshotGate.open();
+  await dash.idle();
+  assert.equal(dash.backgroundWork, null);
+  assert.equal(w.snapshots[S].settings.mod.values.dmOnAction, false);
+  await dash.stop();
+});
+
+test('a snapshot built before a save is corrected right after it lands late', async () => {
+  const { h, w, dash, run } = await setup({ harness: { apps: ['mod'] } });
+  await run('access', IDS.admin);
+  assert.equal(w.snapshots[S].settings.mod.values.dmOnAction, true);
+  const snapshotGate = gate();
+  w.hold = (method, path) => (method === 'PUT' && path === `/bot/snapshot/${S}` ? snapshotGate.promise : null);
+  dash.markDirty(S);
+  await dash.tick();
+  assert.ok(dash.backgroundWork, 'an old snapshot is on its way');
+  const save = await run('change', IDS.admin, { app: 'mod', settings: { dmOnAction: false } });
+  assert.equal(save.result.snapshot.settings.mod.values.dmOnAction, false, 'the save answer carries the new settings');
+  w.hold = null;
+  snapshotGate.open();
+  await dash.idle();
+  assert.equal(w.snapshots[S].settings.mod.values.dmOnAction, true, 'the old snapshot landed last');
+  await dash.tick();
+  await dash.idle();
+  assert.equal(w.snapshots[S].settings.mod.values.dmOnAction, false, 'and the next background run put the new one back');
+});
+
+test('access and change jobs answer before the snapshot goes out, once the server has a recent snapshot', async () => {
+  const { h, w, run } = await setup({ harness: { apps: ['mod'], fakeClock: true } });
+  const paths = () => w.requests.map((r) => `${r.method} ${r.path}`);
+  const first = await run('access', IDS.admin);
+  assert.equal(first.result.grant, true);
+  let order = paths();
+  assert.ok(order.indexOf(`PUT /bot/snapshot/${S}`) < order.indexOf('POST /bot/results'), 'with no snapshot yet, the first one goes out before the answer');
+
+  let mark = w.requests.length;
+  await run('access', IDS.admin);
+  order = paths().slice(mark);
+  assert.ok(order.indexOf('POST /bot/results') >= 0);
+  assert.ok(order.indexOf('POST /bot/results') < order.indexOf(`PUT /bot/snapshot/${S}`), 'a fresh snapshot is refreshed after the answer');
+
+  mark = w.requests.length;
+  const saved = await run('change', IDS.admin, { app: 'mod', settings: { dmOnAction: false } });
+  assert.deepEqual(saved.result.applied, { dmOnAction: false });
+  assert.equal(saved.result.snapshot.settings.mod.values.dmOnAction, false);
+  assert.ok(saved.result.snapshot.apps, 'the worker still gets the apps part with the answer');
+  order = paths().slice(mark);
+  assert.ok(order.indexOf('POST /bot/results') < order.indexOf(`PUT /bot/snapshot/${S}`), 'the save is answered before the full snapshot');
+  assert.equal(w.snapshots[S].settings.mod.values.dmOnAction, false);
+
+  h.clock.t += 6 * 60 * 60_000 + 1;
+  mark = w.requests.length;
+  await run('access', IDS.admin);
+  order = paths().slice(mark);
+  assert.ok(order.indexOf(`PUT /bot/snapshot/${S}`) < order.indexOf('POST /bot/results'), 'an old snapshot is replaced before the answer, since the dashboard may have dropped it');
+});
+
+test('a public page turned off while the background refresh was publishing it stays off', async () => {
+  const { h, w, dash, change } = await setup({ harness: { apps: ['levels'] } });
+  const dels = () => w.requests.filter((r) => r.method === 'DELETE' && r.path === `/bot/public/${S}`).length;
+  h.engine.settings.patchCore(S, { publicPage: { enabled: true, slug: 'test-town' } });
+  const pageGate = gate();
+  w.hold = (method, path) => (method === 'PUT' && path === `/bot/public/${S}` ? pageGate.promise : null);
+  await dash.tick();
+  assert.ok(dash.backgroundWork, 'the refresh is still publishing');
+  const off = await change(IDS.admin, 'system', { settings: { publicPage: { enabled: false, slug: 'test-town' } } });
+  assert.deepEqual(off.result.errors, {});
+  assert.equal(w.publics[S], undefined);
+  w.hold = null;
+  pageGate.open();
+  await dash.idle();
+  assert.equal(w.publics[S], undefined, 'the late publish was taken down again');
+  assert.equal(dels(), 2);
+  await dash.tick();
+  await dash.idle();
+  assert.equal(w.publics[S], undefined);
 });

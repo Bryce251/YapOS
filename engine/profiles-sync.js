@@ -131,17 +131,22 @@ function createProfileSync(engine, { fetch = null, now = null } = {}) {
     let batches = 0;
     for (let i = 0; i < ids.length; i += PROFILES_PER_POST) {
       const chunk = ids.slice(i, i + PROFILES_PER_POST);
-      const profiles = await snapshotsFor(chunk);
-      const r = await client.post('/bot/profiles', { profiles });
+      const t = clock();
+      const marked = chunk.filter((id) => dirty.delete(id));
+      let r;
+      try {
+        const profiles = await snapshotsFor(chunk);
+        r = await client.post('/bot/profiles', { profiles });
+      } catch (e) {
+        for (const id of marked) dirty.add(id);
+        throw e;
+      }
       if (!r.ok) {
+        for (const id of marked) dirty.add(id);
         engine.log?.debug?.(`[profiles] upload answered ${r.status}`);
         break;
       }
-      const t = clock();
-      for (const id of chunk) {
-        pushed.set(id, t);
-        dirty.delete(id);
-      }
+      for (const id of chunk) pushed.set(id, t);
       while (pushed.size > MAX_TRACKED) pushed.delete(pushed.keys().next().value);
       sent += chunk.length;
       batches++;

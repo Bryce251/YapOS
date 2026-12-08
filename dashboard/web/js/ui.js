@@ -150,7 +150,7 @@ export function errorState({ title = 'Something went wrong', body = '', onRetry,
     onRetry ? h('div', { class: 'empty-action' }, button({ label: 'Try again', icon: 'refresh', onClick: onRetry })) : null);
 }
 
-export function pendingState({ onRetry, compact = false, label = 'Waiting for YapOS…', hint = 'Your request is on its way to the bot.' } = {}) {
+export function pendingState({ onRetry, compact = false, label = 'Waiting for YapOS…', hint = 'Your request is on its way to the bot.', slowLabel = "YapOS hasn't answered yet", slowHint = 'It may be offline or restarting. Your request is still waiting and will finish on its own if YapOS comes back.' } = {}) {
   const title = h('h3', { class: 'empty-title', text: label });
   const body = h('p', { class: 'empty-body', text: hint });
   const action = h('div', { class: 'empty-action' });
@@ -160,8 +160,8 @@ export function pendingState({ onRetry, compact = false, label = 'Waiting for Ya
     if (!el.isConnected) return;
     el.classList.add('is-slow');
     replace(iconWrap, icon('signal-off', { size: 20 }));
-    title.textContent = "YapOS hasn't answered yet";
-    body.textContent = 'It may be offline or restarting. Your request is still waiting and will finish on its own if YapOS comes back.';
+    title.textContent = slowLabel;
+    body.textContent = slowHint;
     if (onRetry) replace(action, button({ label: 'Retry', icon: 'refresh', onClick: onRetry }));
   }, SLOW_AFTER_MS);
   return { el, stop: () => clearTimeout(timer) };

@@ -36,10 +36,23 @@ const states = new WeakMap();
 function stateOf(engine) {
   let s = states.get(engine);
   if (!s) {
-    s = { creating: new Set(), closing: new Set(), made: new Map(), logged: new Set(), forms: new Map(), renamed: new Map(), access: new Map(), retry: new Map() };
+    s = { creating: new Set(), closing: new Set(), made: new Map(), logged: new Set(), forms: new Map(), renamed: new Map(), access: new Map(), retry: new Map(), pending: new Set() };
     states.set(engine, s);
   }
   return s;
+}
+
+function later(engine, work) {
+  const { pending } = stateOf(engine);
+  const p = Promise.resolve(work).catch((e) => engine.log.error('[voice] voice_join handler failed:', e));
+  pending.add(p);
+  p.finally(() => pending.delete(p));
+  return p;
+}
+
+async function idle(engine) {
+  const { pending } = stateOf(engine);
+  for (let i = 0; i < 20 && pending.size; i++) await Promise.all([...pending]);
 }
 
 function remember(map, key, value) {
@@ -371,12 +384,12 @@ async function createRoomFor(engine, sid, uid) {
     }
     const max = maxRooms(cfg);
     if (roomList(engine, sid).length >= max) {
-      await logProblem(engine, sid, 'full', `Someone joined **${CREATE_NAME}**, but ${plural(max, 'room')} are already open, the most this server allows. Empty rooms close by themselves. An admin can raise the limit with \`/voice limit 30\`.`, 'Voice rooms are full');
+      later(engine, logProblem(engine, sid, 'full', `Someone joined **${CREATE_NAME}**, but ${plural(max, 'room')} are already open, the most this server allows. Empty rooms close by themselves. An admin can raise the limit with \`/voice limit 30\`.`, 'Voice rooms are full'));
       return null;
     }
     const slot = takeSlot(engine, sid);
     if (!slot.ok) {
-      await logProblem(engine, sid, 'busy', `Lots of people joined **${CREATE_NAME}** at once. Yapin' lets a server make 10 channels a minute, so some people wait a moment; I make their rooms as soon as I can.`, 'Voice rooms are busy');
+      later(engine, logProblem(engine, sid, 'busy', `Lots of people joined **${CREATE_NAME}** at once. Yapin' lets a server make 10 channels a minute, so some people wait a moment; I make their rooms as soon as I can.`, 'Voice rooms are busy'));
       retryLater(engine, sid, uid, slot.waitMs);
       return null;
     }
@@ -389,7 +402,7 @@ async function createRoomFor(engine, sid, uid) {
       channel = await engine.bot.createChannel(sid, name, { kind: 'voice', categoryId: categoryId || undefined });
     } catch (e) {
       const { body } = explain(e, { action: 'make a voice room', perm: 'manage_channels' });
-      await logProblem(engine, sid, 'create', `**${mdSafe(displayName(member), 'Someone')}** joined **${CREATE_NAME}**, but I couldn't make their room.\n${body}`, "Couldn't make a voice room");
+      later(engine, logProblem(engine, sid, 'create', `**${mdSafe(displayName(member), 'Someone')}** joined **${CREATE_NAME}**, but I couldn't make their room.\n${body}`, "Couldn't make a voice room"));
       return null;
     }
     if (!channel?.id) return null;
@@ -414,17 +427,27 @@ async function createRoomFor(engine, sid, uid) {
       note = `➡️ I couldn't move you in by myself, so click <#${room.id}> to join your room. It stays open for a minute while you get there.`;
       if (moved.error?.status === 403) {
         const { body } = explain(moved.error, { action: 'move people into their new room', perm: 'move_members' });
-        await logProblem(engine, sid, 'move', `I made a room for **${mdSafe(displayName(member), 'someone')}** but couldn't move them into it, so they have to click it to join.\n${body}`, "Couldn't move someone into their room");
+        later(engine, logProblem(engine, sid, 'move', `I made a room for **${mdSafe(displayName(member), 'someone')}** but couldn't move them into it, so they have to click it to join.\n${body}`, "Couldn't move someone into their room"));
       }
     }
-    const panel = await postPanel(engine, sid, roomById(engine, sid, room.id) || room, note);
-    if (!panel) return room;
-    const saved = patchRoom(engine, sid, room.id, { panel });
-    if (!saved) await engine.bot.delete(panel.channelId, panel.messageId).catch(() => {});
-    return saved;
+    const made = roomById(engine, sid, room.id) || room;
+    later(engine, finishPanel(engine, sid, made, note));
+    return made;
   } finally {
     st.creating.delete(flight);
   }
+}
+
+async function finishPanel(engine, sid, room, note) {
+  const panel = await postPanel(engine, sid, room, note);
+  if (!panel) return room;
+  const saved = patchRoom(engine, sid, room.id, { panel });
+  if (!saved) {
+    await engine.bot.delete(panel.channelId, panel.messageId).catch(() => {});
+    return null;
+  }
+  if (saved.ownerId !== room.ownerId) return transferRoom(engine, sid, saved, saved.ownerId);
+  return saved;
 }
 
 async function transferRoom(engine, sid, room, newOwner, note) {
@@ -1120,6 +1143,10 @@ export const { setup, teardown, check } = defineApp({
   yap: [{ words: ['voice', 'vc', 'room'], run: runVoice }],
 
   panel: openHome,
+
+  services: (engine) => ({
+    idle: () => idle(engine),
+  }),
 
   help: [
     `Join **${CREATE_NAME}** to get your own voice room. I move you in and send you its control panel.`,

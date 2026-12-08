@@ -42,8 +42,8 @@ export function defaultSleep(ms, signal) {
 }
 
 export function pollDelay(attempt) {
-  const steps = [700, 1000, 1500, 2000, 2000, 2500, 3000];
-  return attempt < steps.length ? steps[attempt] : 4000;
+  const steps = [300, 500, 700, 1000, 1000, 1500, 2000];
+  return attempt < steps.length ? steps[attempt] : 2500;
 }
 
 const STATUS_MESSAGES = {

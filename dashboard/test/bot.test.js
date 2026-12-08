@@ -339,3 +339,46 @@ test('poll answers with the profile ids the activity is waiting for', async () =
   assert.deepEqual(calm.wanted, []);
   assert.equal(calm.hot, false);
 });
+
+test('poll runs its reads side by side, still expires old jobs before claiming, and keeps the same answer shape', async () => {
+  const h = createHarness();
+  h.db.raw.prepare("INSERT INTO jobs (id, type, user_id, data, status, created, updated) VALUES ('old', 'servers', ?, '{}', 'pending', ?, ?)").run(USERS.alice.id, h.clock.t, h.clock.t);
+  advance(h, 2 * MIN + 1);
+  h.db.raw.prepare("INSERT INTO jobs (id, type, user_id, data, status, created, updated) VALUES ('new', 'servers', ?, '{}', 'pending', ?, ?)").run(USERS.bob.id, h.clock.t, h.clock.t);
+  const proto = Object.getPrototypeOf(h.db.prepare('SELECT 1'));
+  const saved = { run: proto.run, first: proto.first, all: proto.all };
+  const log = [];
+  let live = 0;
+  let peak = 0;
+  for (const name of Object.keys(saved)) {
+    proto[name] = async function (...args) {
+      live++;
+      peak = Math.max(peak, live);
+      log.push({ at: 'start', sql: this.sql });
+      try {
+        await new Promise((r) => setImmediate(r));
+        await new Promise((r) => setImmediate(r));
+        return await saved[name].apply(this, args);
+      } finally {
+        live--;
+        log.push({ at: 'end', sql: this.sql });
+      }
+    };
+  }
+  let out;
+  try {
+    out = await h.poll();
+  } finally {
+    Object.assign(proto, saved);
+  }
+  assert.ok(peak > 3, `poll reads ran one after another (${peak} at once)`);
+  const expireEnd = log.findIndex((e) => e.at === 'end' && /SET status = 'error', error = 'timeout'/.test(e.sql));
+  const claimStart = log.findIndex((e) => e.at === 'start' && /SET status = 'claimed'/.test(e.sql));
+  assert.ok(expireEnd >= 0 && claimStart >= 0);
+  assert.ok(expireEnd < claimStart, 'old jobs are expired before new ones are claimed');
+  assert.deepEqual(out.jobs.map((j) => j.id), ['new']);
+  assert.deepEqual(Object.keys(out).sort(), ['clanActions', 'clanJoins', 'hot', 'jobs', 'owner', 'party', 'profileSettings', 'wanted'].sort());
+  assert.equal(out.hot, false);
+  const row = h.db.raw.prepare("SELECT status, error FROM jobs WHERE id = 'old'").get();
+  assert.deepEqual({ ...row }, { status: 'error', error: 'timeout' });
+});

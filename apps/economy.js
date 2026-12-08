@@ -1879,7 +1879,20 @@ async function resetUser(ctx, query) {
   mutateUsers(engine, (doc) => { delete doc.users[found.id]; });
   const cur = currencyOf();
   const undo = adminUndo(ctx, `reset of ${clip(name, 30)}`, async () => {
-    mutateUsers(engine, (doc) => { doc.users[found.id] = saved; });
+    mutateUsers(engine, (doc) => {
+      const now = doc.users[found.id];
+      if (!now) {
+        doc.users[found.id] = saved;
+        return;
+      }
+      const hist = Array.isArray(now.hist) ? now.hist : [];
+      const start = hist.filter((e) => Array.isArray(e) && e[2] === 'Starting balance');
+      const since = { ...now, bal: Math.max(0, (Number(now.bal) || 0) - start.reduce((n, e) => n + (Number(e[1]) || 0), 0)), hist: hist.filter((e) => !start.includes(e)) };
+      const back = structuredClone(saved);
+      foldUser(back, since, GLOBAL_KEY);
+      back.streak = Math.max(Math.floor(Number(saved.streak) || 0), Math.floor(Number(back.streak) || 0));
+      doc.users[found.id] = back;
+    });
   }, { giver: true });
   return ctx.ok('Wallet reset', `**${name}** starts over: their ${price(cur, saved.bal || 0)}, streak, history and inventory are cleared. Roles they bought stay.`, { components: [row(undo.button)] });
 }

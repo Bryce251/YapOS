@@ -67,10 +67,35 @@ test('servers list: job flow, cache for 2 minutes, then refresh', async () => {
   const list = await cached.json();
   assert.equal(list.servers.length, 1);
   assert.equal(list.servers[0].id, SERVER);
+  const tooSoon = await (await h.api('GET', '/api/servers?fresh=1', cookie)).json();
+  assert.equal(tooSoon.servers.length, 1);
+  assert.equal(tooSoon.job, undefined, 'refresh right after a check does not start another one');
+  advance(h, 31 * 1000);
+  const forced = await (await h.api('GET', '/api/servers?fresh=1', cookie)).json();
+  assert.equal(forced.servers.length, 1, 'a forced refresh still shows the saved list right away');
+  assert.equal(forced.refreshing, true);
+  assert.ok(forced.job);
+  const forcedAgain = await (await h.api('GET', '/api/servers?fresh=1', cookie)).json();
+  assert.equal(forcedAgain.job, forced.job, 'a second refresh reuses the open job');
+  await h.answer([{ id: forced.job, ok: true, result: { servers } }]);
   advance(h, 2 * MIN + 1);
-  const stale = await (await h.api('GET', '/api/servers', cookie)).json();
-  assert.equal(stale.pending, true);
+  const staleRes = await h.api('GET', '/api/servers', cookie);
+  assert.equal(staleRes.status, 200, 'an old list is shown at once instead of waiting');
+  const stale = await staleRes.json();
+  assert.equal(stale.servers.length, 1);
+  assert.equal(stale.refreshing, true);
+  assert.ok(stale.job);
   assert.notEqual(stale.job, p.job);
+  const polledStale = await h.poll();
+  assert.equal(polledStale.jobs.length, 1);
+  assert.equal(polledStale.jobs[0].type, 'servers');
+  await h.answer([{ id: stale.job, ok: true, result: { servers: [] } }]);
+  const updated = await (await h.api('GET', '/api/servers', cookie)).json();
+  assert.deepEqual(updated.servers, [], 'the refreshed list replaces the old one');
+  assert.equal(updated.job, undefined);
+  advance(h, 24 * 60 * MIN + 1);
+  const expired = await h.api('GET', '/api/servers', cookie);
+  assert.equal(expired.status, 202, 'a list older than a day is not shown');
 });
 
 test('jobs time out after 2 minutes with a friendly error', async () => {

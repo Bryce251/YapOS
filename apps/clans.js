@@ -611,6 +611,8 @@ async function inviteUser(ctx, query) {
   if (who.id === engine.bot.me?.id || who.bot) return ctx.warn("Bots can't join clans", 'Invite a person instead.');
   const t = nowOf(engine);
   const res = write(engine, (d) => {
+    const mine = clanOfUser(d, uid);
+    if (!mine || mine.id !== c.id || mine.leader !== uid) return { changed: true };
     const theirs = clanOfUser(d, who.id);
     if (theirs) return { inClan: theirs.id === c.id ? 'yours' : 'other' };
     for (const [k, v] of Object.entries(d.declined)) {
@@ -647,6 +649,7 @@ async function inviteUser(ctx, query) {
     feedEvent(d, t, d.clans[c.id], { kind: 'invite', user: who.id, by: uid });
     return { ok: true };
   });
+  if (res.changed) return ctx.warn('That changed', 'The clan changed a moment ago. Try again.');
   if (res.inClan === 'yours') return ctx.info('Already in', `<@${who.id}> is already in ${label(c)}.`);
   if (res.inClan) return ctx.warn('They have a clan', `<@${who.id}> is already in another clan. They need to leave it first.`);
   if (res.limited !== undefined) {

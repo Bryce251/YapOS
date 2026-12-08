@@ -46,7 +46,7 @@ export function childSignal(parent) {
   return ctrl;
 }
 
-export function mountAsync(container, { skeleton, load, render, signal, compact = false }) {
+export function mountAsync(container, { skeleton, load, render, signal, compact = false, pendingText = {} }) {
   let pending = null;
   let token = 0;
   let ctrl = null;
@@ -64,7 +64,7 @@ export function mountAsync(container, { skeleton, load, render, signal, compact 
         signal: sub,
         onPending: () => {
           if (sub.aborted || pending || mine !== token) return;
-          pending = pendingState({ onRetry: run, compact });
+          pending = pendingState({ ...pendingText, onRetry: run, compact });
           replace(container, pending.el);
         },
       });

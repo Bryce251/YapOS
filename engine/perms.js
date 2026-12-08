@@ -7,12 +7,16 @@ const MOD_PERMS = ['kick_members', 'ban_members', 'timeout_members', 'manage_mes
 
 export function createPerms({ bot, settings, isBotOwner = () => false, cacheMs = 60_000, now = () => Date.now() }) {
   const cache = new Map();
-  const cached = async (key, fn) => {
+  const cached = (key, fn) => {
     const hit = cache.get(key);
-    if (hit && now() - hit.at < cacheMs) return hit.value;
-    const value = await fn();
-    cache.set(key, { at: now(), value });
-    return value;
+    if (hit?.p) return hit.p;
+    if (hit && now() - hit.at < cacheMs) return Promise.resolve(hit.value);
+    const p = (async () => fn())().then(
+      (value) => { if (cache.get(key)?.p === p) cache.set(key, { at: now(), value }); return value; },
+      (e) => { if (cache.get(key)?.p === p) cache.delete(key); throw e; },
+    );
+    cache.set(key, { p });
+    return p;
   };
   const invalidate = (prefix = '') => { for (const k of [...cache.keys()]) if (k.startsWith(prefix)) cache.delete(k); };
   const invalidateKey = (k) => cache.delete(k);
@@ -21,11 +25,10 @@ export function createPerms({ bot, settings, isBotOwner = () => false, cacheMs =
   const roles = (sid) => cached(`r:${sid}`, async () => (await bot.roles(sid)) || []);
   const member = (sid, uid) => cached(`m:${sid}:${uid}`, async () => { try { return await bot.member(sid, uid); } catch (e) { if (e.status === 404) return null; throw e; } });
 
-  async function permsOf(sid, uid) {
-    const [m, rs] = await Promise.all([member(sid, uid), roles(sid)]);
+  function permsFrom(sid, m, rs) {
     const out = {};
     const mine = new Set(m?.roles || []);
-    for (const r of rs) {
+    for (const r of rs || []) {
       const isEveryone = /^@?everyone$/i.test(r.name) || r.id === 'everyone' || r.id === sid;
       if (!mine.has(r.id) && !isEveryone) continue;
       for (const [k, v] of Object.entries(r.perms || {})) if (v) out[k] = true;
@@ -33,6 +36,11 @@ export function createPerms({ bot, settings, isBotOwner = () => false, cacheMs =
       if (r.manage_messages) out.manage_messages = true;
     }
     return out;
+  }
+
+  async function permsOf(sid, uid) {
+    const [m, rs] = await Promise.all([member(sid, uid), roles(sid)]);
+    return permsFrom(sid, m, rs);
   }
 
   async function topPosition(sid, uid) {
@@ -46,11 +54,12 @@ export function createPerms({ bot, settings, isBotOwner = () => false, cacheMs =
   async function level(sid, uid) {
     if (!sid || !uid) return 'member';
     if (isBotOwner(uid)) return 'owner';
-    const s = await server(sid).catch(() => null);
+    const [sr, mr, rr] = await Promise.allSettled([server(sid), member(sid, uid), roles(sid)]);
+    const s = sr.status === 'fulfilled' ? sr.value : null;
     if (s?.owner_id && s.owner_id === uid) return 'owner';
     const core = settings?.core?.(sid) || {};
-    const p = await permsOf(sid, uid).catch(() => ({}));
-    const m = await member(sid, uid).catch(() => null);
+    const m = mr.status === 'fulfilled' ? mr.value : null;
+    const p = mr.status === 'fulfilled' && rr.status === 'fulfilled' ? permsFrom(sid, m, rr.value) : {};
     const mine = new Set(m?.roles || []);
     if (ADMIN_PERMS.some((k) => p[k]) || (core.adminRoles || []).some((r) => mine.has(r))) return 'admin';
     if (MOD_PERMS.some((k) => p[k]) || (core.modRoles || []).some((r) => mine.has(r))) return 'mod';

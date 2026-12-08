@@ -34,6 +34,8 @@ import { safetyHelpersRoute } from './safety-helpers.js';
 import { enqueue, freshGrant, recentDenial, expireJobs, JOB_TIMEOUT, SERVER_JOB_TYPES } from './jobs.js';
 
 const SERVERS_TTL = 2 * MINUTE;
+const SERVERS_KEEP = 24 * 60 * MINUTE;
+const SERVERS_REFRESH_GAP = MINUTE / 2;
 const GLOBAL_SLUG = 'global';
 const DEFAULT_CURRENCY = { name: 'Shards', emoji: '💎' };
 const CASES_PAGE_SIZE = 50;
@@ -98,17 +100,21 @@ async function snapshotParts(db, sid, parts) {
   return { parts: out, updatedAt: updatedAt || null };
 }
 
-async function getServers(env, session, t) {
+async function getServers(env, session, url, t) {
   const row = await env.DB
     .prepare('SELECT data, updated FROM user_servers WHERE user_id = ? AND updated >= ?')
-    .bind(session.user_id, t - SERVERS_TTL)
+    .bind(session.user_id, t - SERVERS_KEEP)
     .first();
-  if (row) {
-    const data = parseJsonSafe(row.data, {});
-    return json({ servers: Array.isArray(data.servers) ? data.servers : [], updatedAt: Number(row.updated) });
-  }
-  const job = await enqueue(env.DB, { type: 'servers', userId: session.user_id }, t);
-  return pending(job);
+  const wantFresh = url.searchParams.get('fresh') === '1' && !!row && Number(row.updated) < t - SERVERS_REFRESH_GAP;
+  if (!row) return pending(await enqueue(env.DB, { type: 'servers', userId: session.user_id }, t));
+  const data = parseJsonSafe(row.data, {});
+  const out = { servers: Array.isArray(data.servers) ? data.servers : [], updatedAt: Number(row.updated) };
+  if (!wantFresh && Number(row.updated) >= t - SERVERS_TTL) return json(out);
+  const job = await enqueue(env.DB, { type: 'servers', userId: session.user_id }, t).catch((e) => {
+    if (e instanceof HttpError && e.status === 429) return null;
+    throw e;
+  });
+  return json(job ? { ...out, refreshing: true, job } : out);
 }
 
 async function getJob(env, session, jobId, t) {
@@ -552,7 +558,7 @@ export async function handleApi(request, env, deps, url) {
   if (route[0] === 'party' && (route[1] === 'reports' || route[1] === 'bans' || route[1] === 'modlog')) return partyStaffRoute(request, env, session, route, url, t);
   if (route[0] === 'party') return partyRoute(request, env, session, route, t);
   if (route[0] === 'packs') return packsRoute(request, env, session, route, t);
-  if (n === 1 && route[0] === 'servers' && readOnly) return getServers(env, session, t);
+  if (n === 1 && route[0] === 'servers' && readOnly) return getServers(env, session, url, t);
   if (n === 2 && route[0] === 'jobs' && readOnly) return getJob(env, session, route[1], t);
 
   if (route[0] === 'servers' && n >= 2) {

@@ -110,7 +110,7 @@ const states = new WeakMap();
 function stateOf(engine) {
   let s = states.get(engine);
   if (!s) {
-    s = { scanned: new Map(), running: new Set() };
+    s = { scanned: new Map(), running: new Set(), again: new Set() };
     states.set(engine, s);
   }
   return s;
@@ -128,63 +128,86 @@ async function notify(engine, uid, ids) {
   try {
     const dm = await engine.bot.dm(uid);
     if (!dm) return;
-    await engine.budget.send({ serverId: null, channelId: dm, opts: { embeds: [card({ title, body, color: COLOR, footer: false })] }, priority: 'low', key: `achievements:${uid}` });
+    await engine.budget.send({ serverId: null, channelId: dm, opts: { embeds: [card({ title, body, color: COLOR, footer: false })] }, priority: 'low', key: `achievements:${uid}:${ids.join(',')}` });
   } catch (e) {
     engine.log.debug('[achievements] unlock DM failed', e?.message);
   }
 }
 
+function saveBests(engine, uid, extra) {
+  const best = {};
+  for (const k of ['messages', 'level', 'streak']) {
+    const v = Math.floor(Number(extra[k]) || 0);
+    if (v > 0) best[k] = v;
+  }
+  if (!Object.keys(best).length) return;
+  mutateUser(engine, uid, (u) => {
+    for (const [k, v] of Object.entries(best)) if (v > (Number(u.n[`best_${k}`]) || 0)) u.n[`best_${k}`] = v;
+  });
+}
+
 export async function evaluate(engine, uid, extra = {}) {
   if (!validId(uid) || uid === engine.bot.me?.id) return [];
   const st = stateOf(engine);
-  if (st.running.has(uid)) return [];
+  if (st.running.has(uid)) {
+    saveBests(engine, uid, extra);
+    st.again.add(uid);
+    return [];
+  }
   st.running.add(uid);
   try {
-    const stats = statsOf(engine, uid, extra);
-    const have = readUser(engine, uid).got;
-    const off = readUser(engine, uid).revoked || {};
-    const due = ACHIEVEMENTS.filter((a) => !have[a.id] && !off[a.id] && (stats[a.stat] || 0) >= a.goal).map((a) => a.id);
-    const t = nowOf(engine);
-    const fresh = due.length ? mutateUser(engine, uid, (u) => {
-      const got = [];
-      for (const id of due) {
-        if (u.got[id] || u.revoked?.[id]) continue;
-        u.got[id] = t;
-        u.unseen = [...u.unseen.filter((x) => x !== id), id].slice(-ACHIEVEMENTS.length);
-        got.push(id);
-      }
-      for (const k of ['messages', 'level', 'streak']) {
-        const v = Math.floor(Number(extra[k]) || 0);
-        if (v > (Number(u.n[`best_${k}`]) || 0)) u.n[`best_${k}`] = v;
-      }
-      return got;
-    }) : [];
-    if (!fresh.length) {
-      if (Number(extra.streak) > (Number(readUser(engine, uid).n.best_streak) || 0)) mutateUser(engine, uid, (u) => { u.n.best_streak = Math.floor(Number(extra.streak)); });
-      return [];
-    }
-    const eco = engine.service('economy');
-    for (const id of fresh) {
-      const reward = rewardOf(engine, id);
-      if (!reward || !eco || typeof eco.add !== 'function') continue;
-      try {
-        await eco.add(GLOBAL_KEY, uid, reward, `Achievement: ${BY_ID.get(id).name}`);
-      } catch (e) {
-        engine.log.warn(`[achievements] couldn't pay an achievement reward: ${e?.message}`);
-      }
-    }
-    for (const id of fresh) {
-      try {
-        await engine.bot.emit?.('achievement:unlocked', { user: uid, server_id: null, id });
-      } catch (e) {
-        engine.log.debug('[achievements] achievement:unlocked listener failed', e?.message);
-      }
-    }
-    await notify(engine, uid, fresh);
-    return fresh;
+    const out = await evaluateOnce(engine, uid, extra);
+    while (st.again.delete(uid)) out.push(...await evaluateOnce(engine, uid, {}));
+    return out;
   } finally {
     st.running.delete(uid);
+    st.again.delete(uid);
   }
+}
+
+async function evaluateOnce(engine, uid, extra) {
+  const stats = statsOf(engine, uid, extra);
+  const have = readUser(engine, uid).got;
+  const off = readUser(engine, uid).revoked || {};
+  const due = ACHIEVEMENTS.filter((a) => !have[a.id] && !off[a.id] && (stats[a.stat] || 0) >= a.goal).map((a) => a.id);
+  const t = nowOf(engine);
+  const fresh = due.length ? mutateUser(engine, uid, (u) => {
+    const got = [];
+    for (const id of due) {
+      if (u.got[id] || u.revoked?.[id]) continue;
+      u.got[id] = t;
+      u.unseen = [...u.unseen.filter((x) => x !== id), id].slice(-ACHIEVEMENTS.length);
+      got.push(id);
+    }
+    for (const k of ['messages', 'level', 'streak']) {
+      const v = Math.floor(Number(extra[k]) || 0);
+      if (v > (Number(u.n[`best_${k}`]) || 0)) u.n[`best_${k}`] = v;
+    }
+    return got;
+  }) : [];
+  if (!fresh.length) {
+    if (Number(extra.streak) > (Number(readUser(engine, uid).n.best_streak) || 0)) mutateUser(engine, uid, (u) => { u.n.best_streak = Math.floor(Number(extra.streak)); });
+    return [];
+  }
+  const eco = engine.service('economy');
+  for (const id of fresh) {
+    const reward = rewardOf(engine, id);
+    if (!reward || !eco || typeof eco.add !== 'function') continue;
+    try {
+      await eco.add(GLOBAL_KEY, uid, reward, `Achievement: ${BY_ID.get(id).name}`);
+    } catch (e) {
+      engine.log.warn(`[achievements] couldn't pay an achievement reward: ${e?.message}`);
+    }
+  }
+  for (const id of fresh) {
+    try {
+      await engine.bot.emit?.('achievement:unlocked', { user: uid, server_id: null, id });
+    } catch (e) {
+      engine.log.debug('[achievements] achievement:unlocked listener failed', e?.message);
+    }
+  }
+  notify(engine, uid, fresh).catch((e) => engine.log.debug('[achievements] unlock DM failed', e?.message));
+  return fresh;
 }
 
 export function ownerGrant(engine, uid, id) {

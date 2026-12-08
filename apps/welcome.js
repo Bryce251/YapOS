@@ -107,7 +107,7 @@ const PRESETS = {
 const runtimes = new WeakMap();
 
 function runtime(engine) {
-  if (!runtimes.has(engine)) runtimes.set(engine, { bursts: new Map(), logged: new Map(), late: new Map(), inviteTimes: new Map() });
+  if (!runtimes.has(engine)) runtimes.set(engine, { bursts: new Map(), logged: new Map(), late: new Map(), inviteTimes: new Map(), chains: new Map(), posts: new Set() });
   return runtimes.get(engine);
 }
 
@@ -352,41 +352,83 @@ async function postJoin(ctx, ch, msg) {
   }
 }
 
+function inLine(engine, sid, label, fn) {
+  const rt = runtime(engine);
+  const step = (rt.chains.get(sid) || Promise.resolve())
+    .then(fn)
+    .catch((e) => engine.log.error(`[welcome] ${label} handler failed:`, e));
+  rt.chains.set(sid, step);
+  step.finally(() => { if (rt.chains.get(sid) === step) rt.chains.delete(sid); });
+  return step;
+}
+
+function startPost(ctx, ch, msg) {
+  const { posts } = runtime(ctx.engine);
+  const p = postJoin(ctx, ch, msg).catch((e) => ctx.engine.log.error('[welcome] member_join handler failed:', e));
+  posts.add(p);
+  p.finally(() => posts.delete(p));
+  return p;
+}
+
+async function idle(engine, sid = null) {
+  const rt = runtime(engine);
+  for (let i = 0; i < 20; i++) {
+    const waits = [...(sid ? [rt.chains.get(sid)].filter(Boolean) : rt.chains.values()), ...rt.posts];
+    if (!waits.length) return;
+    await Promise.all(waits);
+  }
+}
+
+async function serverAndCount(engine, sid, given, keepZero = false) {
+  const server = await serverName(engine, sid);
+  const known = keepZero ? given !== null && given !== undefined : !!given;
+  const count = known ? given : await memberCount(engine, sid);
+  return [server, count];
+}
+
+async function afterJoin(ctx, ev, cfg, bursting) {
+  const { engine } = ctx;
+  const sid = ev.server_id;
+  const [[server, count], ch] = await Promise.all([
+    serverAndCount(engine, sid, ev.member_count),
+    cfg.join && !bursting ? joinChannel(engine, sid, cfg) : null,
+  ]);
+  const v = vars({ userId: ev.user_id, username: ev.username, server, count });
+  if (cfg.join && !bursting) {
+    if (ch) startPost(ctx, ch, joinMessage(cfg, v));
+    else recordIssue(engine, sid, 'No channel to post welcome messages in. Pick one in /welcome.');
+  }
+  if (cfg.autoroles?.length) await giveAutoroles(engine, sid, ev.user_id, cfg);
+  if (cfg.dm && !bursting) await sendDm(engine, sid, ev.user_id, cfg, v);
+}
+
 async function onJoin(ctx, ev) {
   const { engine } = ctx;
   const sid = ev.server_id;
   const cfg = ctx.config();
   if (ev.yaposLate) {
     if (cfg.join) queueLate(engine, sid, { id: ev.user_id, username: ev.username });
-    if (cfg.autoroles?.length) await giveAutoroles(engine, sid, ev.user_id, cfg);
+    if (cfg.autoroles?.length) inLine(engine, sid, 'member_join', () => giveAutoroles(engine, sid, ev.user_id, cfg));
     return;
   }
   const bursting = noteJoin(engine, sid);
-  const server = await serverName(engine, sid);
-  const count = ev.member_count || (await memberCount(engine, sid));
+  if (cfg.join && bursting) queueBurst(engine, sid, { id: ev.user_id, username: ev.username });
+  inLine(engine, sid, 'member_join', () => afterJoin(ctx, ev, cfg, bursting));
+}
+
+async function afterLeave(ctx, ev, cfg) {
+  const { engine } = ctx;
+  const ch = await leaveChannel(engine, ev.server_id, cfg);
+  if (!ch) return;
+  const [server, count] = await serverAndCount(engine, ev.server_id, ev.member_count, true);
   const v = vars({ userId: ev.user_id, username: ev.username, server, count });
-  if (cfg.join) {
-    if (bursting) queueBurst(engine, sid, { id: ev.user_id, username: ev.username });
-    else {
-      const ch = await joinChannel(engine, sid, cfg);
-      if (ch) await postJoin(ctx, ch, joinMessage(cfg, v));
-      else recordIssue(engine, sid, 'No channel to post welcome messages in. Pick one in /welcome.');
-    }
-  }
-  if (cfg.autoroles?.length) await giveAutoroles(engine, sid, ev.user_id, cfg);
-  if (cfg.dm && !bursting) await sendDm(engine, sid, ev.user_id, cfg, v);
+  startPost(ctx, ch, leaveMessage(cfg, v));
 }
 
 async function onLeave(ctx, ev) {
-  const { engine } = ctx;
   const cfg = ctx.config();
   if (!cfg.leave || ev.yaposLate) return;
-  const ch = await leaveChannel(engine, ev.server_id, cfg);
-  if (!ch) return;
-  const server = await serverName(engine, ev.server_id);
-  const count = ev.member_count ?? (await memberCount(engine, ev.server_id));
-  const v = vars({ userId: ev.user_id, username: ev.username, server, count });
-  await postJoin(ctx, ch, leaveMessage(cfg, v));
+  inLine(ctx.engine, ev.server_id, 'member_leave', () => afterLeave(ctx, ev, cfg));
 }
 
 async function isAdmin(ctx) {
@@ -1102,6 +1144,7 @@ export const { setup, teardown, check } = defineApp({
     flushLate: (sid) => flushLate(engine, sid),
     checkImage,
     pending: (sid) => runtime(engine).bursts.get(sid)?.total || 0,
+    idle: (sid) => idle(engine, sid),
     inviteMaker: (sid, code) => inviteMaker(engine, sid, code),
   }),
 

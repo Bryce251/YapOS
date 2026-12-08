@@ -781,7 +781,7 @@ test('a game ended by a mod while it is starting gives both stakes back', async 
   assert.deepEqual([bal[A], bal[B]], [100, 100]);
   assert.deepEqual(h.engine.store.get('games', S).open, {});
   assert.equal(svc(h).active(S).games, 0);
-  assert.match(lastText(h, accepted), /ended|over/i);
+  assert.match(h.textOf(live(h, msg.id) || accepted[accepted.length - 1]), /ended|over/i);
   assert.equal(h.engine.scheduler.list({ kind: 'games.cleanup' }).length, 0);
 });
 

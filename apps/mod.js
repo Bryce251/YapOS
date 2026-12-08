@@ -1830,12 +1830,12 @@ function msgQueue(engine, sid, item) {
   }
 }
 
-async function skipAuthor(engine, s, sid, id, bot) {
+async function skipAuthor(engine, s, sid, id, bot, cached = null) {
   if (bot) return true;
   if (!id) return false;
   if (id === engine.bot.me?.id || s.cache.isBot(id)) return true;
-  const members = await engine.cache.members(sid).catch(() => []);
-  const m = (members || []).find((x) => x.id === id);
+  if (cached && cached.authorId === id) return false;
+  const m = await engine.perms.member(sid, id).catch(() => null);
   if (m && (m.bot === true || m.is_bot === true || m.author_bot === true)) {
     s.cache.noteBot(id);
     return true;
@@ -1853,7 +1853,7 @@ async function msgOnUpdate(ctx, ev) {
   const cfg = msgConfig(ctx.engine, sid);
   if (!cfg.edits || !cfg.channel || ev.channel_id === cfg.channel) return;
   const authorId = ev.author_id ?? before?.authorId ?? null;
-  if (await skipAuthor(ctx.engine, s, sid, authorId, ev.author_bot || ev.webhook_id)) return;
+  if (await skipAuthor(ctx.engine, s, sid, authorId, ev.author_bot || ev.webhook_id, before)) return;
   if (before && before.content === String(ev.content ?? '').slice(0, s.cache.limits.maxText)) return;
   msgQueue(ctx.engine, sid, {
     kind: 'edit', messageId: ev.id, channelId: ev.channel_id, authorId, authorName: before?.authorName ?? null,
@@ -1870,7 +1870,7 @@ async function msgOnDelete(ctx, ev) {
   const cfg = msgConfig(ctx.engine, sid);
   if (!cfg.deletes || !cfg.channel || ev.channel_id === cfg.channel) return;
   const authorId = ev.author_id ?? kept?.authorId ?? null;
-  if (await skipAuthor(ctx.engine, s, sid, authorId, false)) return;
+  if (await skipAuthor(ctx.engine, s, sid, authorId, false, kept)) return;
   msgQueue(ctx.engine, sid, { kind: 'delete', messageId: ev.id, channelId: ev.channel_id, authorId, authorName: kept?.authorName ?? null, kept });
 }
 

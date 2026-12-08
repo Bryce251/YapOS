@@ -116,6 +116,7 @@ const MAX_TRACKED = 5000;
 const LIFT_RETRY_MS = 5 * 60_000;
 const RESUME_DELAY_MS = 15_000;
 const MAX_ALERTS = 200;
+const DELETE_AT_ONCE = 3;
 const own = (table, key) => typeof key === 'string' && Object.hasOwn(table, key);
 
 const memories = new WeakMap();
@@ -123,7 +124,7 @@ const memories = new WeakMap();
 function mem(engine) {
   let m = memories.get(engine);
   if (!m) {
-    m = { tracker: new Map(), noticeAt: new Map(), strikeAt: new Map(), joins: new Map(), liftTimers: new Map(), warnedNoDelete: new Set(), busy: new Set(), alerts: new Set(), pruneTimer: null };
+    m = { tracker: new Map(), noticeAt: new Map(), strikeAt: new Map(), joins: new Map(), liftTimers: new Map(), warnedNoDelete: new Set(), busy: new Set(), alerts: new Set(), pending: new Set(), pruneTimer: null };
     memories.set(engine, m);
   }
   return m;
@@ -314,6 +315,19 @@ async function postLog(engine, sid, embed, { components, content, priority = 'lo
   }
 }
 
+function background(engine, work) {
+  const { pending } = mem(engine);
+  const p = Promise.resolve(work).catch((e) => engine.log.error('[automod] message handler failed:', e));
+  pending.add(p);
+  p.finally(() => pending.delete(p));
+  return p;
+}
+
+async function idle(engine) {
+  const { pending } = mem(engine);
+  for (let i = 0; i < 20 && pending.size; i++) await Promise.all([...pending]);
+}
+
 function modPing(engine, sid) {
   const core = engine.settings.core(sid);
   return (core.modRoles || []).map((r) => `<@&${r}>`).join(' ');
@@ -342,18 +356,26 @@ async function warnNoDelete(engine, sid) {
 
 async function deleteMessages(engine, sid, items) {
   const can = await engine.perms.botCan(sid, 'manage_messages').catch(() => ({ ok: true }));
-  if (!can.ok) { await warnNoDelete(engine, sid); return 0; }
+  if (!can.ok) { background(engine, warnNoDelete(engine, sid)); return 0; }
   mem(engine).warnedNoDelete.delete(sid);
   let done = 0;
-  const pending = items.filter((item) => !item.deleted && item.id).slice(-10);
-  for (const item of pending) {
-    try {
-      await engine.bot.delete(item.channelId, item.id);
-      item.deleted = true;
-      done++;
-    } catch (e) {
-      if (e?.status === 403) { await warnNoDelete(engine, sid); break; }
-      item.deleted = true;
+  const pending = items.filter((item) => !item.deleted && !item.deleting && item.id).slice(-10);
+  for (const item of pending) item.deleting = true;
+  for (let i = 0; i < pending.length; i += DELETE_AT_ONCE) {
+    const chunk = pending.slice(i, i + DELETE_AT_ONCE);
+    const results = await Promise.allSettled(chunk.map((item) => engine.bot.delete(item.channelId, item.id)));
+    let refused = false;
+    results.forEach((r, j) => {
+      const item = chunk[j];
+      item.deleting = false;
+      if (r.status === 'fulfilled') { item.deleted = true; done++; }
+      else if (r.reason?.status === 403) refused = true;
+      else item.deleted = true;
+    });
+    if (refused) {
+      for (const item of pending.slice(i + DELETE_AT_ONCE)) item.deleting = false;
+      background(engine, warnNoDelete(engine, sid));
+      break;
     }
   }
   return done;
@@ -394,7 +416,7 @@ async function noteNoMod(engine, sid) {
   engine.store.update(ID, sid, (d) => { d.noModNote = true; }, {});
   const cfg = engine.settings.appConfig(sid, ID);
   const list = strikeActionsInUse(cfg).map((f) => `**${FILTERS[f].label}** (${ACTIONS[actionOf(cfg, f)].label.toLowerCase()})`);
-  await postLog(engine, sid, dialog.warn('Automod needs the Mod app for strikes', `${list.length ? `${list.join(', ')} ${list.length === 1 ? 'is' : 'are'} set to do more than delete` : 'Some filters are set to warn, time out or kick'}, but the **Mod** app isn't installed here. Until it is, I only delete the message and log it.\n-# Install Mod with **/apps**, or change what each filter does in **/automod** → Actions & exemptions. I'll only say this once.`), { priority: 'normal' });
+  background(engine, postLog(engine, sid, dialog.warn('Automod needs the Mod app for strikes', `${list.length ? `${list.join(', ')} ${list.length === 1 ? 'is' : 'are'} set to do more than delete` : 'Some filters are set to warn, time out or kick'}, but the **Mod** app isn't installed here. Until it is, I only delete the message and log it.\n-# Install Mod with **/apps**, or change what each filter does in **/automod** → Actions & exemptions. I'll only say this once.`), { priority: 'normal' }));
 }
 
 function clearNoModNote(engine, sid) {
@@ -452,7 +474,7 @@ async function handleViolation(engine, sid, msg, hit, cfg, uid) {
   const action = actionOf(cfg, FILTER_OF[hit.kind]);
   const fresh = freshStrike(engine, sid, uid, hit.kind);
   if (action === 'log') {
-    if (fresh) await postLog(engine, sid, violationCard(uid, msg, hit, { deleted: null, outcome: 'Logged only' }));
+    if (fresh) background(engine, postLog(engine, sid, violationCard(uid, msg, hit, { deleted: null, outcome: 'Logged only' })));
     return;
   }
   const items = hit.burst?.length ? hit.burst : [{ id: msg.id, channelId: msg.channel_id, deleted: false }];
@@ -460,25 +482,25 @@ async function handleViolation(engine, sid, msg, hit, cfg, uid) {
   const noticed = await postNotice(engine, sid, msg.channel_id, uid, hit.kind);
   if (!noticed && !fresh) return;
   const outcome = fresh ? await applyAction(engine, sid, uid, hit.kind, action) : 'Already handled';
-  await postLog(engine, sid, violationCard(uid, msg, hit, { deleted, outcome }));
+  background(engine, postLog(engine, sid, violationCard(uid, msg, hit, { deleted, outcome })));
 }
 
 async function onMessage(ctx, msg) {
   const { engine, serverId: sid } = ctx;
   if (!sid || msg.dm || msg.author_bot) return;
   const uid = msg.author_id || ctx.userId;
+  if (!uid || uid === engine.bot.me?.id) return;
   await maybeExpireLock(engine, sid);
   const cfg = ctx.config();
-  if (await isExempt(engine, sid, uid, msg.channel_id, cfg)) return;
+  if ((cfg.exempt.channels || []).includes(msg.channel_id)) return;
   const lim = limits(cfg);
   const track = activeHere(cfg, 'spam', msg.channel_id) && !msg.yaposLate ? trackMessage(engine, sid, uid, msg, lim) : null;
-  if (msg.command) {
-    const flood = track && track.recent.length > lim.floodMax ? { kind: 'flood', burst: track.recent } : null;
-    if (flood) await handleViolation(engine, sid, msg, flood, cfg, uid);
-    return;
-  }
-  const hit = checkMessage(cfg, msg, track);
-  if (hit) await handleViolation(engine, sid, msg, hit, cfg, uid);
+  const hit = msg.command
+    ? (track && track.recent.length > lim.floodMax ? { kind: 'flood', burst: track.recent } : null)
+    : checkMessage(cfg, msg, track);
+  if (!hit) return;
+  if (await isExempt(engine, sid, uid, msg.channel_id, cfg)) return;
+  await handleViolation(engine, sid, msg, hit, cfg, uid);
 }
 
 function lockState(engine, sid) {
@@ -1408,6 +1430,7 @@ export const { setup, teardown, check } = defineApp({
     isLocked: (sid) => !!lockState(engine, sid),
     lockdown: (sid, opts) => lockdown(engine, sid, opts),
     lift: (sid, opts) => liftLockdown(engine, sid, opts),
+    idle: () => idle(engine),
   }),
 
   presets: Object.fromEntries(Object.entries(PRESETS).map(([k, p]) => [k, { enabled: true, config: { filters: p.filters, strictness: p.strictness } }])),

@@ -120,8 +120,15 @@ export function createContext(engine, source, { app = null, kind, args, values }
     async roles() { return perms.roles(serverId); },
     async channels(kindFilter) { const all = await engine.cache.channels(serverId); return kindFilter ? all.filter((c) => c.type === kindFilter) : all; },
     async findUser(token) {
+      const id = mentionedUserId(token);
+      if (id) {
+        const warm = serverId ? engine.cache.peekMembers?.(serverId) : null;
+        const inList = Array.isArray(warm) ? warm.find((m) => m.id === id) : null;
+        if (inList) return inList;
+        if (!serverId) return { id };
+        return (await perms.member(serverId, id).catch(() => null)) || { id };
+      }
       const local = resolveUser(token, await ctx.members());
-      if (mentionedUserId(token)) return local;
       const q = nameQuery(token);
       if (!q || !serverId) return local;
       const lq = q.toLowerCase();

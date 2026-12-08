@@ -1032,7 +1032,7 @@ async function afkMentions(engine, msg, uid, now) {
   if (!mentioned.length) return;
   const st = stateOf(engine);
   const by = clip(authorName(msg), 40);
-  const lines = [];
+  const entries = [];
   const note = (a) => {
     if (!a) return a;
     a.count = (Number(a.count) || 0) + 1;
@@ -1059,16 +1059,17 @@ async function afkMentions(engine, msg, uid, now) {
     if (last !== undefined && now - last < AFK_REPLY_GAP_MS) continue;
     if (st.afkReplies.size > THROTTLE_LIMIT) for (const [key, t] of st.afkReplies) if (now - t >= AFK_REPLY_GAP_MS) st.afkReplies.delete(key);
     st.afkReplies.set(k, now);
-    const name = await memberName(engine, msg.server_id, id);
-    lines.push(`💤 **${plain(name)}** is AFK: ${plain(reason)} (${when})`);
+    entries.push({ id, reason, when });
   }
-  if (!lines.length) return;
-  try {
-    const sent = await engine.budget.send({ serverId: msg.server_id, channelId: msg.channel_id, content: clip(lines.join('\n'), 1900), priority: 'low', opts: { replyTo: msg.id } });
-    deleteLater(engine, msg.channel_id, sent, AFK_NOTE_TTL_MS);
-  } catch (e) {
-    engine.log.debug('could not post the AFK note', e?.message);
-  }
+  if (!entries.length) return;
+  postAfkNote(engine, msg, entries).catch((e) => engine.log.debug('could not post the AFK note', e?.message));
+}
+
+async function postAfkNote(engine, msg, entries) {
+  const names = await Promise.all(entries.map((e) => memberName(engine, msg.server_id, e.id)));
+  const lines = entries.map((e, i) => `💤 **${plain(names[i])}** is AFK: ${plain(e.reason)} (${e.when})`);
+  const sent = await engine.budget.send({ serverId: msg.server_id, channelId: msg.channel_id, content: clip(lines.join('\n'), 1900), priority: 'low', opts: { replyTo: msg.id } });
+  deleteLater(engine, msg.channel_id, sent, AFK_NOTE_TTL_MS);
 }
 
 async function welcomeBack(engine, msg, uid, now) {
@@ -1100,12 +1101,9 @@ async function welcomeBack(engine, msg, uid, now) {
   const more = elsewhere > 0 ? [`-# + ${elsewhere} in other servers.`] : [];
   const older = count > mentions.length ? [`-# I keep the last ${AFK_LINKS}.`] : [];
   const schedule = win ? [`-# Your scheduled AFK (${plain(clip(oneLine(win.reason), 60))}) is off until next time.`] : [];
-  try {
-    const sent = await engine.budget.send({ serverId: msg.server_id, channelId: msg.channel_id, content: clip([head, ...links, ...more, ...older, ...schedule].join('\n'), 1900), priority: 'normal', opts: { replyTo: msg.id } });
-    deleteLater(engine, msg.channel_id, sent, WELCOME_TTL_MS);
-  } catch (e) {
-    engine.log.debug('could not post the welcome back note', e?.message);
-  }
+  engine.budget.send({ serverId: msg.server_id, channelId: msg.channel_id, content: clip([head, ...links, ...more, ...older, ...schedule].join('\n'), 1900), priority: 'normal', opts: { replyTo: msg.id } })
+    .then((sent) => deleteLater(engine, msg.channel_id, sent, WELCOME_TTL_MS))
+    .catch((e) => engine.log.debug('could not post the welcome back note', e?.message));
 }
 
 const wordsOf = (text) => String(text ?? '').toLowerCase().match(WORD_CHARS) || [];
@@ -1499,6 +1497,13 @@ async function onReaction(ctx, ev) {
     if (i >= 0) u.bookmarks.times.splice(i, 1);
     u.bookmarks.recent = u.bookmarks.recent.filter((x) => x !== ev.message_id);
   });
+  deliverBookmark(engine, ev, uid, release).catch((e) => {
+    engine.log.debug('[pocket] bookmark failed', e?.message);
+    release();
+  });
+}
+
+async function deliverBookmark(engine, ev, uid, release) {
   const user = readUser(engine, uid);
 
   let m;

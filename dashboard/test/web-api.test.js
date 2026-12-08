@@ -111,10 +111,20 @@ test('job polling stops when aborted', async () => {
   assert.equal(polls, 2);
 });
 
-test('poll delays back off and cap', () => {
-  assert.equal(pollDelay(0), 700);
-  assert.ok(pollDelay(3) >= pollDelay(1));
-  assert.equal(pollDelay(50), 4000);
+test('poll delays start quick, back off and cap', () => {
+  assert.equal(pollDelay(0), 300);
+  assert.equal(pollDelay(1), 500);
+  for (let i = 1; i < 20; i++) assert.ok(pollDelay(i) >= pollDelay(i - 1), `step ${i}`);
+  assert.equal(pollDelay(7), 2500);
+  assert.equal(pollDelay(50), 2500);
+  let waited = 0;
+  let polls = 0;
+  while (waited < 2000) waited += pollDelay(polls++);
+  assert.ok(polls >= 4, 'an answer that lands in the first two seconds is seen within a few hundred ms');
+  waited = 0;
+  polls = 0;
+  while (waited < 60_000) waited += pollDelay(polls++);
+  assert.ok(polls <= 35, `one waiting job uses ${polls} of the 60 requests a minute`);
 });
 
 test('an expired grant is re-checked through the access job and the request is retried once', async () => {

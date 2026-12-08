@@ -1,5 +1,11 @@
+import { looksLikeFeatureOff } from './errors.js';
+
 const TTL_MS = 60_000;
+export const FAIL_LONG_MS = 5 * 60_000;
+export const FAIL_SHORT_MS = 30_000;
 const MAX_ENTRIES = 5000;
+
+const lastingFailure = (e) => e?.status === 401 || e?.status === 403 || e?.status === 404 || looksLikeFeatureOff(e);
 
 const caches = new WeakMap();
 function cacheOf(engine) {
@@ -10,16 +16,24 @@ function cacheOf(engine) {
 
 const nowOf = (engine) => engine.scheduler?.now?.() ?? Date.now();
 
-async function remember(engine, key, fn) {
+function store(c, key, entry) {
+  c.delete(key);
+  c.set(key, entry);
+  while (c.size > MAX_ENTRIES) c.delete(c.keys().next().value);
+}
+
+function remember(engine, key, fn) {
   const c = cacheOf(engine);
   const now = nowOf(engine);
   const hit = c.get(key);
-  if (hit && now - hit.at < TTL_MS) return hit.value;
-  const value = await fn();
-  c.delete(key);
-  c.set(key, { at: now, value });
-  while (c.size > MAX_ENTRIES) c.delete(c.keys().next().value);
-  return value;
+  if (hit?.p) return hit.p;
+  if (hit && now - hit.at < (hit.ttl ?? TTL_MS)) return hit.error ? Promise.reject(hit.error) : Promise.resolve(hit.value);
+  const p = (async () => fn())().then(
+    (value) => { if (c.get(key)?.p === p) store(c, key, { at: now, value }); return value; },
+    (error) => { if (c.get(key)?.p === p) store(c, key, { at: now, error: error ?? new Error('Lookup failed'), ttl: lastingFailure(error) ? FAIL_LONG_MS : FAIL_SHORT_MS }); throw error; },
+  );
+  c.set(key, { p });
+  return p;
 }
 
 export function forgetVisibility(engine) {
@@ -47,9 +61,9 @@ export async function isPublicChannel(engine, sid, channelId) {
   if (!sid || !channelId) return false;
   try {
     return await remember(engine, `p:${sid}:${channelId}`, async () => {
-      const ch = await channelOf(engine, sid, channelId);
+      const [ch, overrides] = await Promise.all([channelOf(engine, sid, channelId), overridesOf(engine, channelId).catch((e) => ({ failed: e }))]);
       if (!ch || ch.private) return false;
-      const overrides = await overridesOf(engine, channelId);
+      if (!Array.isArray(overrides)) throw overrides.failed ?? new Error('Channel permissions lookup failed');
       return !overrides.some((o) => isEveryone(o, sid) && denies(o, 'view_channel'));
     });
   } catch {
@@ -83,16 +97,14 @@ export async function canMemberSee(engine, sid, uid, channelId) {
   if (!sid || !uid || !channelId) return false;
   try {
     return await remember(engine, `s:${sid}:${channelId}:${uid}`, async () => {
-      const member = await engine.perms.member(sid, uid).catch(() => null);
+      const directOf = async () => (typeof engine.bot.getPermissions === 'function' ? engine.bot.getPermissions(sid, uid, channelId) : null);
+      const [member, ch, direct] = await Promise.all([
+        engine.perms.member(sid, uid).catch(() => null),
+        channelOf(engine, sid, channelId),
+        directOf().catch(() => null),
+      ]);
       if (!member) return false;
-      const ch = await channelOf(engine, sid, channelId);
       if (!ch) return false;
-      let direct = null;
-      try {
-        direct = typeof engine.bot.getPermissions === 'function' ? await engine.bot.getPermissions(sid, uid, channelId) : null;
-      } catch {
-        direct = null;
-      }
       if (direct && typeof direct === 'object') {
         if (direct.owner || direct.administrator) return true;
         const view = direct.permissions?.view_channel;
